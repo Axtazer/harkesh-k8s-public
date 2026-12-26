@@ -1,0 +1,180 @@
+---
+# Serveurs MCP officiels de VictoriaMetrics : requêtes MetricsQL (vmsingle) et LogsQL (VictoriaLogs) pour Claude.
+# Ils remplacent un MCP Grafana : la base de Grafana est en emptyDir (un compte de service créé dans l'UI
+# disparaîtrait au redémarrage) et les données sont ici, pas dans Grafana (dashboards = dépôt).
+# Lecture seule par nature : ils n'appellent que les API de requête ; « export » et les outils de debug
+# sont désactivés par défaut (MCP_DISABLED_TOOLS). vmsingle et VictoriaLogs n'ont pas d'auth : seuls ces
+# pods y accèdent depuis mcp (NetworkPolicy des deux côtés). Les logs peuvent contenir ce que les applis
+# y écrivent : c'est le prix de la lecture des logs.
+# Aucune adresse publique : le portail MCP Cloudflare les appelle en réseau privé (routes hostname du tunnel).
+# Image : utilisateur « mcp » non numérique → runAsUser explicite. Racine en lecture seule : /tmp en emptyDir (index de la doc).
+# cf. _docs/apps/mcp.md
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: victoriametrics-mcp
+  namespace: mcp
+  labels:
+    app: victoriametrics-mcp
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  selector:
+    matchLabels:
+      app: victoriametrics-mcp
+  template:
+    metadata:
+      labels:
+        app: victoriametrics-mcp
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: victoriametrics-mcp
+          image: ghcr.io/victoriametrics/mcp-victoriametrics:v1.23.0@sha256:b3a829204e7e3e900b8c10adff8d956598ecced54d13ceb5a109638c046348cc
+          env:
+            - name: VM_INSTANCE_ENTRYPOINT
+              value: http://vmsingle-victoria-metrics-k8s-stack.monitoring.svc:8428
+            - name: VM_INSTANCE_TYPE
+              value: single
+            - name: MCP_SERVER_MODE
+              value: http
+            - name: MCP_LISTEN_ADDR
+              value: ":8080"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+          # Au démarrage, l'index de la doc embarquée est copié dans /tmp (ou reconstruit en mémoire, lent, si /tmp
+          # n'est pas inscriptible) AVANT l'ouverture du port : startupProbe large pour ne pas tuer le pod pendant ce temps
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: http
+          readinessProbe:
+            tcpSocket:
+              port: http
+          # 128Mi tuait le pod au démarrage (OOMKilled) : la doc VictoriaMetrics embarquée est chargée en mémoire
+          resources:
+            requests:
+              cpu: 10m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: victoriametrics-mcp
+  namespace: mcp
+spec:
+  selector:
+    app: victoriametrics-mcp
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: victorialogs-mcp
+  namespace: mcp
+  labels:
+    app: victorialogs-mcp
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  selector:
+    matchLabels:
+      app: victorialogs-mcp
+  template:
+    metadata:
+      labels:
+        app: victorialogs-mcp
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: victorialogs-mcp
+          image: ghcr.io/victoriametrics/mcp-victorialogs:v1.12.0@sha256:ff1850217a3ce09f27a07497f1aea54306959f151c6020139368ec340d448fd8
+          env:
+            - name: VL_INSTANCE_ENTRYPOINT
+              value: http://victoria-logs.monitoring.svc.cluster.local:9428
+            - name: MCP_SERVER_MODE
+              value: http
+            - name: MCP_LISTEN_ADDR
+              value: ":8081"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8081
+          # Au démarrage, l'index de la doc embarquée est copié dans /tmp (ou reconstruit en mémoire, lent, si /tmp
+          # n'est pas inscriptible) AVANT l'ouverture du port : startupProbe large pour ne pas tuer le pod pendant ce temps
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: http
+          readinessProbe:
+            tcpSocket:
+              port: http
+          # 128Mi tuait le pod au démarrage (OOMKilled) : la doc VictoriaMetrics embarquée est chargée en mémoire
+          resources:
+            requests:
+              cpu: 10m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: victorialogs-mcp
+  namespace: mcp
+spec:
+  selector:
+    app: victorialogs-mcp
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http

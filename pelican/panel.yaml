@@ -1,0 +1,248 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pelican
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  labels:
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+    shared-gateway-access: "true"
+---
+# --- Deployment ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pelican-panel
+  namespace: pelican
+spec:
+  replicas: 1
+  # Recreate : la base du panel est en SQLite sur un PVC RWO, et l'image lance ses migrations au
+  # démarrage. En RollingUpdate, l'ancien et le nouveau pod tournaient ensemble sur la même base.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: panel
+  revisionHistoryLimit: 1
+  template:
+    metadata:
+      labels:
+        app: panel
+    spec:
+      automountServiceAccountToken: false
+      # Le Panel joint Wings par https://node01.mydomain2.fr:8443 avec un connect timeout de 1 s
+      # (DNS inclus). Avec le ndots:5 par défaut, chaque résolution essaie d'abord tous les
+      # domaines de recherche (A + AAAA, relayés en DoT par l'hôte sur cache froid) et peut
+      # dépasser la seconde → cURL error 28 et 403 Livewire sur la console. ndots:1 résout
+      # directement les FQDN ; le Panel n'utilise aucun nom court du cluster.
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      securityContext:
+        fsGroup: 82
+        fsGroupChangePolicy: Always
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: panel
+          image: ghcr.io/pelican/panel:v1.0.1@sha256:b23be40dc1c0f145c1d63d05003fe66607279d18a7881fe88df31ad6cb14f8fa
+          securityContext:
+            allowPrivilegeEscalation: false
+          env:
+            - name: APP_URL
+              value: "https://panel.mydomain2.fr"
+            - name: APP_ENV
+              value: "production"
+            - name: APP_DEBUG
+              value: "false"
+            - name: XDG_DATA_HOME
+              value: "/pelican-data"
+            - name: BEHIND_PROXY
+              value: "true"
+            - name: APP_TIMEZONE
+              value: "Europe/Paris"
+            - name: CADDY_TRUSTED_PROXIES
+              value: "trusted_proxies static private_ranges"
+            # Laravel : vraie IP client (X-Forwarded-For de cloudflared, pods 10.0.0.0/8) dans
+            # l'activité et les sessions, au lieu de l'IP du pod cloudflared. Seuls les pods du
+            # cluster joignent le panel (networkpolicy.yaml), l'en-tête n'est pas falsifiable d'Internet.
+            - name: TRUSTED_PROXIES
+              value: "10.0.0.0/8"
+            # Logs Laravel sur stderr → VictoriaLogs (14 j) ; storage/logs est un emptyDir perdu au redémarrage
+            - name: LOG_CHANNEL
+              value: "stderr"
+            # SSO authentik (fournisseur OAuth « Authentik » intégré au Panel), seule façon de se connecter :
+            # formulaire mot de passe coupé (AUTH_DISABLE_PASSWORD_LOGIN). À la première connexion, le compte
+            # Panel est relié par e-mail (SHOULD_LINK_MISSING_USERS) : authentik n'envoie email_verified=true
+            # qu'avec l'attribut pelican_email posé par un admin (non modifiable par l'utilisateur), sinon
+            # Pelican refuse. Pas de création automatique de compte.
+            # Secours si authentik est en panne : AUTH_DISABLE_PASSWORD_LOGIN=false (kubectl set env).
+            # Ne pas régler OAuth dans Admin > Paramètres : l'écran écrit /pelican-data/.env, qui peut primer
+            # sur ces variables. cf. _docs/apps/authentik.md
+            - name: AUTH_DISABLE_PASSWORD_LOGIN
+              value: "true"
+            # Connexion Discord coupée (activée autrefois dans Admin > Paramètres > OAuth) : elle contournait
+            # authentik et son A2F, y compris pour un compte désactivé dans authentik.
+            - name: OAUTH_DISCORD_ENABLED
+              value: "false"
+            # Passkeys Pelican neutralisées : identifiant de site (RP ID) volontairement faux, toute
+            # connexion ou création de passkey échoue (le bouton reste, Pelican n'a pas d'option pour le
+            # masquer ; le plugin authentik-sync le cache). Elles contourneraient authentik.
+            - name: PASSKEYS_RELYING_PARTY_ID
+              value: "passkeys-desactivees.invalid"
+            - name: PASSKEYS_STRICT_ORIGIN
+              value: "true"
+            # Plugin authentik-sync (dépôt Axtazer/pelican-authentik-sync, installé dans le volume plugins) :
+            # chaque nouveau compte Pelican (invitation de sous-utilisateur comprise) reçoit un compte
+            # authentik relié (attribut pelican_email, groupe pelican) et le lien d'activation authentik
+            # par mail. Le mail « compte créé » de Pelican est donc coupé. cf. _docs/apps/authentik.md
+            - name: PANEL_SEND_ACCOUNT_CREATED_NOTIFICATION
+              value: "false"
+            - name: AUTHENTIK_SYNC_URL
+              value: "https://auth.mydomain2.fr"
+            - name: AUTHENTIK_SYNC_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: pelican-oidc
+                  key: authentik-token
+                  optional: true   # sans jeton, le plugin ne fait rien
+            - name: AUTHENTIK_SYNC_GROUP
+              value: "pelican"
+            # Invitations : flow d'inscription et modèle de mail (authentik/blueprints.yaml app-pelican.yaml,
+            # authentik/email-templates.yaml)
+            - name: AUTHENTIK_SYNC_ENROLLMENT_FLOW
+              value: "harkesh-invitation-pelican"
+            - name: AUTHENTIK_SYNC_EMAIL_TEMPLATE
+              value: "harkesh/invitation-pelican.html"
+            # Style commun des mails (plugin 0.9.0+) : « axtazer · jeux », textes du plugin, expéditeur
+            # « Axtazer Jeux » (l'adresse reste celle d'Admin > Paramètres > Mail). cf. _docs/apps/authentik.md
+            - name: AUTHENTIK_SYNC_MAIL_BRAND
+              value: "axtazer"
+            - name: AUTHENTIK_SYNC_MAIL_SERVICE
+              value: "jeux"
+            # Photo de profil (plugin 0.11.0+) : photo du compte authentik (data URI JPEG), copiée par
+            # authentik-sync:enforce toutes les 5 min. cf. _docs/apps/comptes.md
+            - name: AUTHENTIK_SYNC_AVATARS
+              value: "true"
+            - name: FILAMENT_AVATAR_PROVIDER
+              value: "authentik"
+            - name: MAIL_FROM_NAME
+              value: "Axtazer Jeux"
+            - name: OAUTH_AUTHENTIK_ENABLED
+              value: "true"
+            - name: OAUTH_AUTHENTIK_BASE_URL
+              value: "https://auth.mydomain2.fr"
+            - name: OAUTH_AUTHENTIK_DISPLAY_NAME
+              value: "authentik"
+            - name: OAUTH_AUTHENTIK_CLIENT_ID
+              value: "pelican"
+            - name: OAUTH_AUTHENTIK_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: pelican-oidc
+                  key: client-secret
+                  optional: true   # le Panel démarre même si l'item 1Password manque (SSO alors en échec)
+            - name: OAUTH_AUTHENTIK_SHOULD_CREATE_MISSING_USERS
+              value: "false"
+            - name: OAUTH_AUTHENTIK_SHOULD_LINK_MISSING_USERS
+              value: "true"
+            # Mails : réglés dans Admin > Paramètres > Mail (Resend, écrits dans /pelican-data/.env).
+            # « Compte créé » et « mot de passe oublié » relèvent d'authentik (coupés par le plugin
+            # authentik-sync). « Ajouté à un serveur » coupé aussi : une invitation de sous-utilisateur ne doit
+            # envoyer QUE le mail d'authentik (la notification dans le Panel reste). Restent : serveur
+            # installé / réinstallé, retiré d'un serveur. cf. _docs/apps/authentik.md
+            - name: PANEL_SEND_ADDED_TO_SERVER_NOTIFICATION
+              value: "false"
+          volumeMounts:
+            - name: pelican-data
+              mountPath: /pelican-data
+            - name: pelican-logs
+              mountPath: /var/www/html/storage/logs
+            - name: pelican-plugins
+              mountPath: /var/www/html/plugins
+          resources:
+            requests:
+              cpu: 300m
+              memory: 512Mi
+            limits:
+              cpu: 1000m
+              memory: 1.5Gi
+          readinessProbe:
+            tcpSocket:
+              port: 80
+            initialDelaySeconds: 15   # réduit de 90s → 15s
+            periodSeconds: 10
+            timeoutSeconds: 5
+            successThreshold: 1
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: 80
+            initialDelaySeconds: 30   # réduit de 120s → 30s
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+      volumes:
+        - name: pelican-data
+          persistentVolumeClaim:
+            claimName: pelican-data-pvc
+        - name: pelican-logs
+          emptyDir: {}
+        - name: pelican-plugins
+          persistentVolumeClaim:
+            claimName: pelican-plugins-pvc
+---
+# --- Service ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pelican-panel-svc
+  namespace: pelican
+spec:
+  selector:
+    app: panel
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 80
+---
+# --- Wings communication ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: wings-internal
+  namespace: pelican
+spec:
+  type: ExternalName
+  externalName: wings-svc.wings.svc.cluster.local
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pelican-data-pvc
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  namespace: pelican
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pelican-plugins-pvc
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  namespace: pelican
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi

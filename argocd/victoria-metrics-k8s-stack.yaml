@@ -1,0 +1,317 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: victoria-metrics-k8s-stack
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  project: default
+  sources:
+    - chart: victoria-metrics-k8s-stack
+      repoURL: https://victoriametrics.github.io/helm-charts
+      targetRevision: 0.101.0
+      helm:
+        values: |
+          vmsingle:
+            enabled: true
+            spec:
+              retentionPeriod: "30d"
+              storage:
+                storageClassName: local-path
+                accessModes:
+                  - ReadWriteOnce
+                resources:
+                  requests:
+                    storage: 20Gi
+              # Durcissement sans changer d'utilisateur (données root sur le PVC local-path) :
+              # seccomp + no-new-privs + aucune capability (appliqué aussi au config-reloader)
+              securityContext:
+                seccompProfile:
+                  type: RuntimeDefault
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+          vmagent:
+            enabled: true
+            spec:
+              scrapeInterval: 60s
+              selectAllByDefault: true
+              extraArgs:
+                promscrape.maxScrapeSize: "64MiB"
+              # VPS Hermès (cf. _docs/vps-hermes.md, monitoring/vps-hermes.yaml) : valeurs tirées du Secret vps-node-exporter ;
+              # /config (8429) affiche %{VPS_…}, pas les valeurs. optional : si le Secret ou un champ manque, vmagent démarre
+              # quand même et laisse %{VAR} tel quel (envtemplate) → seule la cible vps-hermes échoue (401/403).
+              extraEnvs:
+                - name: VPS_NE_USER
+                  valueFrom: {secretKeyRef: {name: vps-node-exporter, key: username, optional: true}}
+                - name: VPS_NE_PASSWORD
+                  valueFrom: {secretKeyRef: {name: vps-node-exporter, key: password, optional: true}}
+                - name: VPS_CF_ID
+                  valueFrom: {secretKeyRef: {name: vps-node-exporter, key: cf-access-client-id, optional: true}}
+                - name: VPS_CF_SECRET
+                  valueFrom: {secretKeyRef: {name: vps-node-exporter, key: cf-access-client-secret, optional: true}}
+              inlineScrapeConfig: |
+                - job_name: vps-hermes
+                  scheme: https
+                  metrics_path: /metrics
+                  scrape_interval: 60s
+                  scrape_timeout: 20s
+                  basic_auth:
+                    username: "%{VPS_NE_USER}"
+                    password: "%{VPS_NE_PASSWORD}"
+                  headers:
+                    - "CF-Access-Client-Id: %{VPS_CF_ID}"
+                    - "CF-Access-Client-Secret: %{VPS_CF_SECRET}"
+                  static_configs:
+                    - targets: [metrics-vps.mydomain2.fr]
+                      labels:
+                        instance: vps-hermes
+              # Durcissement sans changer d'utilisateur (données root sur le PVC local-path) :
+              # seccomp + no-new-privs + aucune capability (appliqué aussi au config-reloader)
+              securityContext:
+                seccompProfile:
+                  type: RuntimeDefault
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+          victoria-metrics-operator:
+            enabled: true
+            operator:
+              disable_prometheus_converter: false
+          # Datasource par defaut (VictoriaMetrics, API compatible Prometheus) nommee/uid "prometheus"
+          # pour matcher les references de datasource par nom "prometheus" codees en dur dans les
+          # dashboards importes (cf. monitoring/grafana-dashboards-*.yaml, generes par monitoring/dashboards/generate.py).
+          defaultDatasources:
+            victoriametrics:
+              datasources:
+                - name: prometheus
+                  type: prometheus
+                  access: proxy
+                  uid: prometheus
+                  isDefault: true
+                  # = scrapeInterval de vmagent : $__rate_interval >= 4 x 60s
+                  jsonData:
+                    timeInterval: 60s
+          # Sync-job desactive : il telechargeait a chaque sync des dashboards et VMRules depuis les
+          # branches master/main de GitHub (non epingles, hors Git). Les dashboards sont dans le depot
+          # (monitoring/grafana-dashboards-*.yaml, generes par monitoring/dashboards/generate.py) ; les
+          # VMRules (recording/alerting) ne servaient a rien sans vmalert (alerting prevu dans Grafana).
+          syncJob:
+            enabled: false
+          defaultDashboards:
+            enabled: false
+          defaultRules:
+            enabled: false
+          grafana:
+            enabled: true
+            # Dossiers Grafana : annotation grafana_folder sur chaque ConfigMap de dashboard
+            sidecar:
+              dashboards:
+                folderAnnotation: grafana_folder
+                provider:
+                  foldersFromFilesStructure: true
+              # Alerting provisionné : ConfigMaps grafana_alert (monitoring/grafana-alerting.yaml)
+              alerts:
+                enabled: true
+                label: grafana_alert
+                labelValue: "1"
+            admin:
+              existingSecret: grafana-admin
+              userKey: username
+              passwordKey: password
+            # Service de rendu (Chromium) : capture du panneau lié à une alerte, jointe au mail de secours
+            # (VPS Hermès / ntfy injoignable ; seules ces deux règles ont __dashboardUid__/__panelId__). Un navigateur
+            # est lancé à chaque capture puis fermé : ~25 Mo au repos, ~1,2 Go pendant ~5 s (mesuré le 2026-12-24).
+            # Si la capture échoue, le mail part sans image et affiche la barre de 6 h. cf. _docs/monitoring.md#mail-de-secours
+            # Jeton partagé Grafana <-> renderer : champ « token » de grafana-admin (1Password), nom de clé imposé par
+            # le chart des deux côtés. Grafana refuse de démarrer avec le jeton par défaut « - » ; le jeton aléatoire du
+            # chart (lookup) changerait à chaque rendu ArgoCD. Sans ce champ, le nouveau pod Grafana attend
+            # (CreateContainerConfigError) et l'ancien continue de servir.
+            imageRenderer:
+              enabled: true
+              existingSecret: grafana-admin
+              image:
+                registry: docker.io
+                repository: grafana/grafana-image-renderer
+                # Tag + digest dans « tag » (Renovate, renovate.json) : le champ sha du chart n'a pas le préfixe sha256:
+                tag: v5.12.15@sha256:e519890474fa5d3f2cf636444b29766d5cae3d3cbad93cba74c0321403d1ec76
+                pullPolicy: IfNotPresent
+              env:
+                HTTP_HOST: "0.0.0.0"
+                XDG_CONFIG_HOME: /tmp/.chromium
+                XDG_CACHE_HOME: /tmp/.chromium
+                BROWSER_TIMEZONE: Europe/Paris
+                # Laisser de la marge à Chromium sous la limite du conteneur (doc du renderer)
+                GOMEMLIMIT: 192MiB
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  memory: 1536Mi
+              # NetworkPolicies écrites à la main (monitoring/networkpolicy.yaml), pas celles du chart
+              networkPolicy:
+                limitIngress: false
+                limitEgress: false
+            # Cadre des mails d'alerte (monitoring/grafana-email-templates.yaml), chargé par [emails] templates_pattern
+            extraConfigmapMounts:
+              - name: grafana-email-templates
+                mountPath: /usr/share/grafana/public/emails-harkesh
+                configMap: grafana-email-templates
+                readOnly: true
+                # optional : sans la ConfigMap, Grafana démarre et envoie son mail d'origine
+                optional: true
+            plugins:
+              - yesoreyeram-infinity-datasource
+              - victoriametrics-logs-datasource  # VictoriaLogs (argocd/victoria-logs.yaml)
+            envValueFrom:
+              CLOUDFLARE_API_TOKEN:
+                secretKeyRef:
+                  name: grafana-admin
+                  key: cloudflare-token
+              # Contact point mail (alertes canal=mail : VPS ou ntfy injoignable) : clé SMTP Resend, champ
+              # smtp-password de grafana-admin. optional : sans lui, seuls les mails échouent (logs Grafana).
+              GF_SMTP_PASSWORD:
+                secretKeyRef:
+                  name: grafana-admin
+                  key: smtp-password
+                  optional: true
+              # Contact points ntfy (monitoring/grafana-alerting.yaml). optional : Grafana démarre même
+              # si le champ manque (les notifications échouent alors en 401/403, visible dans les logs).
+              NTFY_TOKEN:
+                secretKeyRef:
+                  name: grafana-admin
+                  key: ntfy-token
+                  optional: true
+              # SSO authentik (OIDC, provider/app « grafana » dans authentik ; cf. _docs/apps/authentik.md).
+              # optional : sans le champ, Grafana démarre quand même (connexion impossible tant que
+              # disable_login_form est à true, cf. plus bas).
+              GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET:
+                secretKeyRef:
+                  name: grafana-admin
+                  key: client-secret
+                  optional: true
+            grafana.ini:
+              analytics:
+                check_for_updates: true
+              # SSO authentik. auth_url = URL publique (navigateur) ; token/userinfo = URL interne du
+              # Service (pas de dépendance à Cloudflare pour le back-channel). Flux ouverts dans monitoring/ et
+              # authentik/networkpolicy.yaml. Accès réservé au groupe authentik cf-admin (binding de
+              # l'application), qui donne le rôle Admin ; role_attribute_strict refuse tout autre compte.
+              # Connexion uniquement par authentik : disable_login_form désactive le formulaire ET la
+              # connexion par mot de passe (POST /login). La Basic Auth de l'API reste active : le sidecar
+              # d'alerting s'en sert (compte admin grafana-admin) pour recharger les règles provisionnées.
+              # Si authentik est en panne : repasser disable_login_form à false (PR) le temps du dépannage.
+              auth:
+                disable_login_form: true
+                signout_redirect_url: https://auth.mydomain2.fr/application/o/grafana/end-session/
+              auth.generic_oauth:
+                enabled: true
+                name: authentik
+                icon: signin
+                client_id: grafana
+                scopes: openid email profile
+                auth_url: https://auth.mydomain2.fr/application/o/authorize/
+                token_url: http://authentik-server.authentik.svc.cluster.local:9000/application/o/token/
+                api_url: http://authentik-server.authentik.svc.cluster.local:9000/application/o/userinfo/
+                use_pkce: true
+                auto_login: true
+                allow_sign_up: true
+                # Identifiant Grafana = e-mail, pas le nom d'utilisateur authentik : celui-ci peut coïncider
+                # avec le compte admin local (Secret grafana-admin) → « user already exists » / « User sync failed ».
+                login_attribute_path: email
+                email_attribute_path: email
+                name_attribute_path: name
+                role_attribute_path: contains(groups[*], 'cf-admin') && 'Admin'
+                role_attribute_strict: true
+              # Mails d'alerte (contact point « mail ») par Resend, comme authentik. Mot de passe : GF_SMTP_PASSWORD.
+              smtp:
+                enabled: true
+                host: smtp.resend.com:587
+                user: resend
+                from_address: alertes@mail.mydomain2.fr
+                from_name: Harkesh
+                startTLS_policy: MandatoryStartTLS
+              # Modèles de mail : ceux de Grafana, puis les nôtres qui remplacent ng_alert_notification.html
+              # (chemins relatifs à public/). Retirer la 3e entrée = retour au mail d'origine de Grafana.
+              # Captures des panneaux liés aux alertes (service de rendu ci-dessus), une à la fois
+              unified_alerting.screenshots:
+                capture: true
+                max_concurrent_screenshots: 1
+              rendering:
+                concurrent_render_request_limit: 1
+              emails:
+                templates_pattern: emails/*.html, emails/*.txt, emails-harkesh/*.html
+              log:
+                mode: console
+              date_formats:
+                default_timezone: Europe/Paris
+              paths:
+                data: /var/lib/grafana/
+                logs: /var/log/grafana
+                plugins: /var/lib/grafana/plugins
+                provisioning: /etc/grafana/provisioning
+              server:
+                domain: grafana.mydomain.fr
+                root_url: https://grafana.mydomain.fr
+                serve_from_sub_path: false
+              unified_storage:
+                index_path: /var/lib/grafana-search/bleve
+          alertmanager:
+            enabled: false
+          kube-state-metrics:
+            enabled: true
+          prometheus-node-exporter:
+            enabled: true
+            # Les exclusions filesystem (mount-points / fs-types) sont posées par le chart
+            # prometheus-node-exporter >= 6.0 (defaultArgs) : ne pas les répéter ici, node-exporter
+            # refuse un flag passé deux fois et crashe au démarrage.
+            # textfile : métriques écrites par les scripts de l'hôte (sauvegardes restic, cf.
+            # infra/host/backup/harkesh-backup.sh), lues via la racine de l'hôte déjà montée en lecture
+            # seule sur /host/root (fichiers *.prom lisibles par nobody).
+            extraArgs:
+              - --collector.textfile.directory=/host/root/var/lib/node_exporter/textfile
+          vmalert:
+            enabled: false
+          # kubeApiServer reste actif (aligne sur kube-prometheus-stack) ; kubelet/coreDns
+          # gardent aussi les defauts du chart (actifs).
+          # kubeControllerManager/kubeScheduler/kubeEtcd desactives : composants kubeadm
+          # bindes sur 127.0.0.1 sur ce cluster, targets injoignables/down en permanence.
+          # kubeProxy desactive : remplace par Cilium (kubeProxyReplacement: true). Le DaemonSet
+          # kube-proxy pose par kubeadm init est un reste a supprimer (procedure dans _docs/reinstallation.md,
+          # section Cilium) -- ses metriques n'ont aucun interet.
+          kubeApiServer:
+            enabled: true
+            vmScrape:
+              spec:
+                endpoints:
+                  - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+                    port: https
+                    scheme: https
+                    tlsConfig:
+                      caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+                      serverName: kubernetes
+                    metricRelabelConfigs:
+                      - action: drop
+                        source_labels: [__name__]
+                        regex: apiserver_(request_body_size|request_duration_seconds|request_sli_duration_seconds|response_sizes|watch_list_duration_seconds|watch_cache_read_wait_seconds)_bucket
+          kubeControllerManager:
+            enabled: false
+          kubeScheduler:
+            enabled: false
+          kubeEtcd:
+            enabled: false
+          kubeProxy:
+            enabled: false
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

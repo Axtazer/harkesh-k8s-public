@@ -1,0 +1,409 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: comptes
+  labels:
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+---
+# Panel de gestion des comptes (root.mydomain2.fr). Code : dépôt privé Axtazer/harkesh-comptes.
+# Deux pods, même image : web (pages, agit dans authentik avec le jeton de la personne connectée, aucun accès
+# réseau aux applis) et synchro (lit authentik en lecture seule, aligne Jellyfin/Jellyseerr/Nextcloud,
+# Pelican en lecture). cf. _docs/apps/comptes.md
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: comptes-web
+  namespace: comptes
+  labels:
+    app: comptes-web
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  selector:
+    matchLabels:
+      app: comptes-web
+  template:
+    metadata:
+      labels:
+        app: comptes-web
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      imagePullSecrets:
+        - name: ghcr-secret
+      containers:
+        - name: web
+          image: ghcr.io/axtazer/harkesh-comptes:latest@sha256:c5d7ff5d014a68b0c336ba846432fc216c96004a79e786a61547dc3964378a4c
+          imagePullPolicy: IfNotPresent
+          command: ["comptes-web"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: PUBLIC_URL
+              value: https://root.mydomain2.fr
+            - name: AUTHENTIK_URL
+              value: https://auth.mydomain2.fr
+            # Back-channel (jeton OIDC, userinfo, API) par l'URL interne
+            - name: AUTHENTIK_API_URL
+              value: http://authentik-server.authentik.svc.cluster.local:9000
+            - name: OIDC_CLIENT_ID
+              value: comptes
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-web
+                  key: oidc-client-secret
+            - name: SYNCHRO_URL
+              value: http://comptes-synchro.comptes.svc.cluster.local:8081
+            # Consommation Resend : service comptes-resend, seul à détenir la clé ; cf. _docs/apps/comptes.md
+            - name: RESEND_URL
+              value: http://comptes-resend.comptes.svc.cluster.local:8082
+            # Page de statut publique (lecture seule, sans clé) ; cf. _docs/apps/comptes.md
+            - name: UPTIME_KUMA_URL
+              value: https://status.mydomain2.fr
+            - name: UPTIME_KUMA_SLUG
+              value: default
+            # Page Supervision : VictoriaMetrics (lecture seule, cf. networkpolicy.yaml). Pas de cible VPS tant
+            # que ses métriques ne sont pas collectées (job vps-hermes).
+            - name: METRICS_URL
+              value: http://vmsingle-victoria-metrics-k8s-stack.monitoring.svc:8428
+            - name: SYNC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-web
+                  key: sync-secret
+            - name: INVITATION_FLOW
+              value: harkesh-invitation
+            # Étape e-mail utilisée pour « Envoyer le mail de réinitialisation » (nom, résolu au démarrage)
+            - name: RECOVERY_EMAIL_STAGE  # « Envoyer un lien de réinitialisation » (les activations ont leurs propres étapes)
+              value: harkesh-reinitialisation-mail
+            - name: COMPTES_INVITATION_TEMPLATES
+              value: "Détaillée=harkesh/invitation.html|Courte=harkesh/invitation-courte.html"
+            # Relance d'un compte pas encore activé : variantes proposées (libellé=étape e-mail authentik)
+            - name: COMPTES_ACTIVATION_STAGES
+              value: "Détaillée=harkesh-premiere-connexion-mail|Courte=harkesh-premiere-connexion-courte-mail"
+            # Aperçu des mails : copie des modèles d'authentik (comptes/mail-templates.yaml, générée et
+            # vérifiée en CI), rendue avec les infos du compte et un lien factice
+            - name: MAIL_TEMPLATES_DIR
+              value: /mail
+          volumeMounts:
+            - name: mail-templates
+              mountPath: /mail/harkesh
+              readOnly: true
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 192Mi
+        # Réduction des photos de profil (flow harkesh-photo d'authentik, import unique de la synchro).
+        # Conteneur à part, SANS secret ni variable ni volume : un défaut de décodage d'image (Pillow) n'atteint
+        # ni les jetons de session du panel (mémoire du conteneur web) ni ses secrets. Port 8084 ouvert
+        # seulement à authentik-server et comptes-synchro (networkpolicy.yaml). cf. _docs/apps/comptes.md
+        - name: image
+          image: ghcr.io/axtazer/harkesh-comptes:latest@sha256:c5d7ff5d014a68b0c336ba846432fc216c96004a79e786a61547dc3964378a4c
+          imagePullPolicy: IfNotPresent
+          command: ["comptes-image"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - containerPort: 8084
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8084
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8084
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+      volumes:
+        - name: mail-templates
+          configMap:
+            name: comptes-mail-templates
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: comptes-web
+  namespace: comptes
+spec:
+  selector:
+    app: comptes-web
+  ports:
+    - name: http
+      port: 8080
+    # Conteneur image (photos de profil), interne
+    - name: image
+      port: 8084
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: comptes-synchro
+  namespace: comptes
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: comptes-synchro
+  namespace: comptes
+  labels:
+    app: comptes-synchro
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: comptes-synchro
+  template:
+    metadata:
+      labels:
+        app: comptes-synchro
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      imagePullSecrets:
+        - name: ghcr-secret
+      containers:
+        - name: synchro
+          image: ghcr.io/axtazer/harkesh-comptes:latest@sha256:c5d7ff5d014a68b0c336ba846432fc216c96004a79e786a61547dc3964378a4c
+          imagePullPolicy: IfNotPresent
+          command: ["comptes-synchro"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            # Simulation tant que Flo n'a pas validé la liste des actions prévues sur le panel
+            - name: SYNC_DRY_RUN  # synchro réelle depuis le 23/12 (accord de Flo), cf. _docs/apps/comptes.md
+              value: "false"
+            - name: STATE_PATH
+              value: /data/state.db
+            - name: AUTHENTIK_URL
+              value: http://authentik-server.authentik.svc.cluster.local:9000
+            # Envois programmés : flows publics déroulés en anonyme (aucun jeton) ; hôte public pour que les
+            # liens des mails pointent sur auth.mydomain2.fr. cf. _docs/apps/comptes.md
+            - name: AUTHENTIK_PUBLIC_HOST
+              value: auth.mydomain2.fr
+            - name: JELLYFIN_URL
+              value: http://jellyfin.media.svc.cluster.local:8096
+            - name: JELLYSEERR_URL
+              value: http://jellyseerr.media.svc.cluster.local:5055
+            - name: NEXTCLOUD_URL
+              value: http://nextcloud.nextcloud.svc.cluster.local
+            # Domaine de confiance de Nextcloud (NEXTCLOUD_TRUSTED_DOMAINS) envoyé en Host
+            - name: NEXTCLOUD_HOST
+              value: nas.mydomain.fr
+            - name: NEXTCLOUD_USER
+              value: comptes-synchro
+            - name: PELICAN_URL
+              value: http://pelican-panel-svc.pelican.svc.cluster.local
+            # Photos de profil vers Jellyfin : réglage à part, indépendant de SYNC_DRY_RUN (seuls « poser l'image »
+            # et « retirer l'image » d'un compte Jellyfin lié). cf. _docs/apps/comptes.md
+            - name: PHOTOS_APPLY
+              value: "true"
+            # Import unique des photos déjà présentes dans Jellyfin/Nextcloud : réduites par le conteneur image
+            - name: IMAGE_URL
+              value: http://comptes-web.comptes.svc.cluster.local:8084
+            # Clés de l'élément 1Password comptes-synchro, nommées une à une (cf. onepassword.yaml)
+            - name: AUTHENTIK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-synchro
+                  key: AUTHENTIK_TOKEN
+            - name: JELLYFIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-synchro
+                  key: JELLYFIN_API_KEY
+            - name: JELLYSEERR_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-synchro
+                  key: JELLYSEERR_API_KEY
+            - name: NEXTCLOUD_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-synchro
+                  key: NEXTCLOUD_APP_PASSWORD
+            - name: PELICAN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-synchro
+                  key: PELICAN_API_KEY
+            - name: SYNC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-synchro
+                  key: SYNC_SECRET
+            # Alerte authentik → /webhook : refusée sans l'en-tête X-Authentik-Secret (envoyé par le worker)
+            - name: WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-webhook
+                  key: WEBHOOK_SECRET
+          ports:
+            - containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: comptes-synchro
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: comptes-synchro
+  namespace: comptes
+spec:
+  selector:
+    app: comptes-synchro
+  ports:
+    - port: 8081
+---
+# Consommation Resend (carte de la Supervision). La clé RESEND_API_KEY est « Full access » (seul droit qui lit
+# GET /usage ; elle peut aussi lire les mails envoyés) : ce pod est le SEUL à la recevoir, depuis son propre
+# élément 1Password (comptes-resend), et ne détient rien d'autre. Entrée : comptes-web seulement ; sortie :
+# api.resend.com:443 seulement (networkpolicy.yaml). Aucun Ingress. cf. _docs/apps/comptes.md
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: comptes-resend
+  namespace: comptes
+  labels:
+    app: comptes-resend
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  selector:
+    matchLabels:
+      app: comptes-resend
+  template:
+    metadata:
+      labels:
+        app: comptes-resend
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      imagePullSecrets:
+        - name: ghcr-secret
+      containers:
+        - name: resend
+          image: ghcr.io/axtazer/harkesh-comptes:latest@sha256:c5d7ff5d014a68b0c336ba846432fc216c96004a79e786a61547dc3964378a4c
+          imagePullPolicy: IfNotPresent
+          command: ["comptes-resend"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: RESEND_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-resend
+                  key: RESEND_API_KEY
+          ports:
+            - containerPort: 8082
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 5m
+              memory: 32Mi
+            limits:
+              memory: 96Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: comptes-resend
+  namespace: comptes
+spec:
+  selector:
+    app: comptes-resend
+  ports:
+    - port: 8082

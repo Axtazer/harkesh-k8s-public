@@ -1,0 +1,45 @@
+# Métriques du VPS Hermès (cf. _docs/vps-hermes.md). Chemin : vmagent → https://metrics-vps.mydomain2.fr (application
+# Access « metrics-vps », politique Service Auth : jeton de service vmagent-harkesh, en-têtes CF-Access-Client-Id/Secret)
+# → tunnel VPS-Hermes → node_exporter 127.0.0.1:9100 (Basic Auth). Le job est un inlineScrapeConfig de vmagent
+# (argocd/victoria-metrics-k8s-stack.yaml) : un VMStaticScrape ne sait pas lire un en-tête dans un Secret.
+# Les %{VAR} y sont remplacés par les variables d'environnement tirées du Secret ci-dessous.
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: vps-node-exporter
+  namespace: monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  # champs : username, password (Basic Auth node_exporter), cf-access-client-id, cf-access-client-secret
+  itemPath: "vaults/k8s-home/items/vps-node-exporter"
+---
+# vmagent -> metrics-vps.mydomain2.fr:443 et rien d'autre sur Internet (toFQDNs + inspection DNS).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: vmagent-allow-egress-vps-hermes
+  namespace: monitoring
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: vmagent
+      app.kubernetes.io/instance: victoria-metrics-k8s-stack
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toFQDNs:
+        - matchName: metrics-vps.mydomain2.fr
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP

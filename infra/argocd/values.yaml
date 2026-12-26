@@ -1,0 +1,41 @@
+---
+# Values du chart Helm argo-cd (https://argoproj.github.io/argo-helm), appliquées par
+# argocd/argocd.yaml (ArgoCD auto-géré). Le bootstrap `helm install` de _docs/reinstallation.md utilise ce
+# même fichier pour que la release initiale et l'Application rendent exactement la même chose.
+# Hors du dossier argocd/ : root le lirait comme un manifest K8s (même modèle que infra/cilium/values.yaml).
+configs:
+  params:
+    # TLS terminé par Cloudflare : l'Ingress cloudflare-tunnel tape argocd-server:80 en HTTP.
+    # Sans ça, argocd-server redirige vers HTTPS -> boucle de redirection derrière le tunnel.
+    server.insecure: true
+  # SSO authentik en OIDC natif (sans dex) : provider/app « argocd » dans authentik, accès lié au groupe
+  # cf-admin. Le secret client vient du Secret argocd-oidc (argocd/argocd-oidc-onepassword.yaml).
+  # argocd-server joint l'issuer public (découverte, JWKS, token) : les sondes blackbox du cluster vers
+  # auth.mydomain2.fr passent, le Bot Fight Mode ne bloque pas cette sortie. Compte admin local désactivé
+  # (admin.enabled) : seule connexion = authentik. Secours : CLI `argocd --core` (kubeconfig, sans
+  # passer par le serveur) ou réactivation temporaire de admin.enabled. cf. _docs/apps/authentik.md
+  cm:
+    url: https://argocd.mydomain.fr
+    admin.enabled: "false"
+    oidc.config: |
+      name: authentik
+      issuer: https://auth.mydomain2.fr/application/o/argocd/
+      clientID: argocd
+      clientSecret: $argocd-oidc:client-secret
+      requestedScopes: ["openid", "profile", "email"]
+      logoutURL: https://auth.mydomain2.fr/application/o/argocd/end-session/
+  rbac:
+    # Groupe authentik cf-admin -> admin ArgoCD ; tout autre compte SSO n'a aucun droit.
+    policy.default: ""
+    policy.csv: |
+      g, cf-admin, role:admin
+    scopes: "[groups]"
+
+# dex inutile (SSO OIDC natif ci-dessus) et pas de notifications configurées : dex et le
+# controller de notifications tournaient pour rien.
+# argocd/argocd.yaml est en prune: false : leurs ressources déjà déployées ne sont pas supprimées
+# par le sync, nettoyage manuel unique (commande dans _docs/reinstallation.md, section « Nettoyage après désactivation… »).
+dex:
+  enabled: false
+notifications:
+  enabled: false

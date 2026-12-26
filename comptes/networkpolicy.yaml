@@ -1,0 +1,366 @@
+---
+# Deny-all par défaut (ingress + egress) pour le namespace comptes. Flux ré-ouverts :
+#   cloudflared            ─► comptes-web:8080        (root.mydomain2.fr, cf. routes.yaml)
+#   comptes-web            ─► authentik-server:9000   (OIDC + API avec le jeton de la personne connectée)
+#   comptes-web            ─► comptes-synchro:8081    (état, « relis et aligne », purge ; secret en en-tête)
+#   authentik-worker       ─► comptes-synchro:8081    (alerte webhook : relance une synchro)
+#   comptes-synchro        ─► authentik-server:9000   (lecture seule + flows publics des envois programmés, en anonyme)
+#   authentik-server       ─► comptes-web:8084        (conteneur image : réduction des photos, flow harkesh-photo)
+#   comptes-synchro        ─► comptes-web:8084        (conteneur image : import unique des photos)
+#   comptes-synchro        ─► jellyfin:8096, jellyseerr:5055 (media), nextcloud:80, pelican-panel:80
+#   comptes-web            ─► comptes-resend:8082     (consommation Resend, chiffres seulement)
+#   comptes-resend         ─► api.resend.com:443      (GET /usage ; FQDN seul, cf. fin de fichier ; seul pod avec la clé)
+#   comptes-web            ─► status.mydomain2.fr:443   (Uptime Kuma, page de statut publique ; FQDN seul, cf. fin de fichier)
+#   comptes-web            ─► auth.mydomain2.fr:443     (clés publiques JWKS d'authentik pour vérifier la signature de l'ID
+#                                                      token ; en HTTPS public, chemin distinct du canal interne du jeton)
+#   comptes-web            ─► monitoring/vmsingle:8428 (page Supervision : GET /api/v1/query et /api/v1/query_range
+#                                                      SEULEMENT, filtré en L7 par Cilium ; vmsingle n'a pas d'auth)
+#   tous                   ─► kube-dns:53
+# comptes-web n'a AUCUN accès aux applis : seul comptes-synchro détient leurs clés.
+# Miroirs : authentik/, jellyfin/, media-stack/, monitoring/, nextcloud/, pelican/ networkpolicy.yaml.
+# Diagnostic : kubectl exec -n kube-system ds/cilium -- hubble observe -n comptes --verdict DROPPED --follow
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: comptes-default-deny
+  namespace: comptes
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: comptes-allow-egress-dns
+  namespace: comptes
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: comptes-web-allow-ingress-cloudflared
+  namespace: comptes
+spec:
+  podSelector:
+    matchLabels:
+      app: comptes-web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cloudflare-tunnel-ingress-controller
+          podSelector:
+            matchLabels:
+              app: controlled-cloudflared-connector
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: comptes-web-allow-egress
+  namespace: comptes
+spec:
+  podSelector:
+    matchLabels:
+      app: comptes-web
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: authentik
+          podSelector:
+            matchLabels:
+              app: authentik-server
+      ports:
+        - port: 9000
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: comptes-synchro
+      ports:
+        - port: 8081
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: comptes-synchro-allow-ingress
+  namespace: comptes
+spec:
+  podSelector:
+    matchLabels:
+      app: comptes-synchro
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: comptes-web
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: authentik
+          podSelector:
+            matchLabels:
+              app: authentik-worker
+      ports:
+        - port: 8081
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: comptes-synchro-allow-egress
+  namespace: comptes
+spec:
+  podSelector:
+    matchLabels:
+      app: comptes-synchro
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: authentik
+          podSelector:
+            matchLabels:
+              app: authentik-server
+      ports:
+        - port: 9000
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: media
+          podSelector:
+            matchLabels:
+              app: jellyfin
+      ports:
+        - port: 8096
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: media
+          podSelector:
+            matchLabels:
+              app: jellyseerr
+      ports:
+        - port: 5055
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: nextcloud
+          podSelector:
+            matchLabels:
+              app: nextcloud
+      ports:
+        - port: 80
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: pelican
+          podSelector:
+            matchLabels:
+              app: panel
+      ports:
+        - port: 80
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: comptes-web
+      ports:
+        - port: 8084
+          protocol: TCP
+---
+# Conteneur image du pod comptes-web (8084) : authentik-server (politique du flow harkesh-photo) et
+# comptes-synchro (import unique) seulement. Il partage le réseau du pod web (mêmes sorties : authentik,
+# status, vmsingle) mais aucun de ses secrets.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: comptes-web-allow-ingress-image
+  namespace: comptes
+spec:
+  podSelector:
+    matchLabels:
+      app: comptes-web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: authentik
+          podSelector:
+            matchLabels:
+              app: authentik-server
+        - podSelector:
+            matchLabels:
+              app: comptes-synchro
+      ports:
+        - port: 8084
+          protocol: TCP
+---
+# comptes-web -> status.mydomain2.fr:443 (Uptime Kuma sur le VPS Hermès, via Cloudflare) et auth.mydomain2.fr:443
+# (JWKS d'authentik, cf. _docs/apps/comptes.md « Connexion »), et rien d'autre
+# sur Internet : règle par nom (toFQDNs), qui demande à Cilium d'inspecter les requêtes DNS du pod
+# (règle dns ci-dessous). Seules les routes publiques /api/status-page/* et /api/entry-page (Kuma) et
+# /application/o/comptes/jwks/ (authentik) sont appelées.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: comptes-web-allow-egress-uptime-kuma
+  namespace: comptes
+spec:
+  endpointSelector:
+    matchLabels:
+      app: comptes-web
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toFQDNs:
+        - matchName: status.mydomain2.fr
+        - matchName: auth.mydomain2.fr  # JWKS (/application/o/comptes/jwks/), lu à la connexion
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+# comptes-web -> vmsingle:8428 (page Supervision). vmsingle expose aussi /api/v1/admin/*, la suppression
+# de séries et les snapshots SANS authentification : règle HTTP (L7, Envoy de Cilium) qui n'autorise que
+# GET sur les deux routes de lecture. Tout le reste reçoit un 403 du proxy. Miroir : monitoring/networkpolicy.yaml.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: comptes-web-allow-egress-vmsingle
+  namespace: comptes
+spec:
+  endpointSelector:
+    matchLabels:
+      app: comptes-web
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: monitoring
+            app.kubernetes.io/name: vmsingle
+            app.kubernetes.io/instance: victoria-metrics-k8s-stack
+      toPorts:
+        - ports:
+            - port: "8428"
+              protocol: TCP
+          rules:
+            http:
+              # path = expression régulière comparée au chemin COMPLET, chaîne de requête comprise
+              # (« /api/v1/query » seul répondait 403 à « /api/v1/query?query=… »)
+              - method: GET
+                path: "/api/v1/query([?].*)?"
+              - method: GET
+                path: "/api/v1/query_range([?].*)?"
+---
+# comptes-resend -> api.resend.com:443, et rien d'autre (GET /usage côté code). La clé RESEND_API_KEY est
+# « Full access » : seul ce pod la détient. cf. _docs/apps/comptes.md
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: comptes-resend-allow-egress-resend
+  namespace: comptes
+spec:
+  endpointSelector:
+    matchLabels:
+      app: comptes-resend
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toFQDNs:
+        - matchName: api.resend.com
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+# comptes-resend : entrée depuis comptes-web seulement (8082)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: comptes-resend-allow-ingress-web
+  namespace: comptes
+spec:
+  podSelector:
+    matchLabels:
+      app: comptes-resend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: comptes-web
+      ports:
+        - port: 8082
+          protocol: TCP
+---
+# comptes-web -> comptes-resend:8082
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: comptes-web-allow-egress-resend
+  namespace: comptes
+spec:
+  podSelector:
+    matchLabels:
+      app: comptes-web
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: comptes-resend
+      ports:
+        - port: 8082
+          protocol: TCP

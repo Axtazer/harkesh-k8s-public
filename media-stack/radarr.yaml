@@ -1,0 +1,120 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: radarr
+  namespace: media
+  labels:
+    app: radarr
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: radarr
+  template:
+    metadata:
+      labels:
+        app: radarr
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: radarr
+          image: lscr.io/linuxserver/radarr:latest@sha256:70ac2568d013c5dbdd19c4d44096aa21bf6bd4f72df1c0acbb5a032074b3ca3d
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+          ports:
+            - containerPort: 7878
+              name: http
+          env:
+            # Utilisateur flo (1000) + groupe media (984) propriétaire de /mnt/hdd/media (dirs 2775, setgid).
+            # L'init linuxserver fait `lsiown -R` sur /config au démarrage. UMASK 002 : fichiers
+            # créés accessibles en écriture au groupe (import/déplacement entre apps).
+            - name: PUID
+              value: "1000"
+            - name: PGID
+              value: "984"
+            - name: UMASK
+              value: "002"
+            - name: TZ
+              value: Europe/Paris
+            # SSO authentik en OIDC natif (Radarr >= 7) : provider/app « radarr » dans authentik, liée
+            # au groupe cf-admin, Cloudflare Access reste devant. Redirect URI : /signin-oidc.
+            # Radarr n'accepte qu'UN utilisateur, comparé à l'e-mail VÉRIFIÉ ou au sub : authentik envoie
+            # email_verified=false, donc le provider radarr est en sub_mode « user_email » (sub = e-mail authentik du compte
+            # axtazer : à changer ici en même temps que dans authentik). Secret client : Secret radarr-oidc (secrets.yaml). Les variables priment sur
+            # config.xml. Retour à External : METHOD=External et retirer les OIDC*.
+            # cf. _docs/apps/media-stack.md
+            - name: RADARR__AUTH__METHOD
+              value: Oidc
+            - name: RADARR__AUTH__REQUIRED
+              value: Enabled
+            - name: RADARR__AUTH__OIDCAUTHORITY
+              value: https://auth.mydomain2.fr/application/o/radarr/
+            - name: RADARR__AUTH__OIDCCLIENTID
+              value: radarr
+            - name: RADARR__AUTH__OIDCCLIENTSECRET
+              valueFrom:
+                secretKeyRef:
+                  name: radarr-oidc
+                  key: client-secret
+            - name: RADARR__AUTH__OIDCUSERIDENTIFIER
+              value: homelab@mydomain2.fr
+            # Faire confiance aux en-têtes X-Forwarded-* de cloudflared (pods 10.0.0.0/8, pool Cilium) :
+            # sans ça Radarr se croit en http et envoie redirect_uri=http://…/signin-oidc, refusé par
+            # authentik. Seuls cloudflared et les apps du namespace joignent Radarr (networkpolicy.yaml).
+            - name: RADARR__SERVER__TRUSTEDNETWORKS
+              value: 10.0.0.0/8
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 2Gi
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: media
+              mountPath: /data
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 7878
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 7878
+            initialDelaySeconds: 15
+            periodSeconds: 10
+      volumes:
+        - name: config
+          hostPath:
+            path: /srv/appdata/radarr
+            type: DirectoryOrCreate
+        - name: media
+          hostPath:
+            path: /mnt/hdd/media
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: radarr
+  namespace: media
+spec:
+  type: ClusterIP
+  selector:
+    app: radarr
+  ports:
+    - name: http
+      port: 7878
+      targetPort: 7878

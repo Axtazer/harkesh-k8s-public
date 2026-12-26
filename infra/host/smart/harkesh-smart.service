@@ -1,0 +1,8 @@
+[Unit]
+Description=Santé SMART des disques → métriques Grafana (cf. _docs/hote.md)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/harkesh-smart/harkesh-smart.py
+Nice=10
+IOSchedulingClass=idle

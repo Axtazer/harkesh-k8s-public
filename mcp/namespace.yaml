@@ -1,0 +1,10 @@
+---
+# Serveurs MCP en lecture seule pour Claude (connecteurs claude.ai) : Kubernetes, métriques, logs.
+# Aucune donnée : pas d'annotation Prune=false/Delete=false. cf. _docs/apps/mcp.md
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mcp
+  labels:
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

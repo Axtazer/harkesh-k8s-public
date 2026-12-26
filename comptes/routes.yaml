@@ -1,0 +1,21 @@
+---
+# root.mydomain2.fr (remplace root-panel depuis le 2026-12-22) : derrière Cloudflare Access (politique Login, cf. _docs/cloudflare.md) puis connexion
+# authentik réservée à cf-admin. comptes-synchro n'est pas publié.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: comptes-tunnel
+  namespace: comptes
+spec:
+  ingressClassName: cloudflare-tunnel
+  rules:
+    - host: root.mydomain2.fr
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: comptes-web
+                port:
+                  number: 8080

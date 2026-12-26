@@ -1,0 +1,17 @@
+# Unité systemd --user du VPS Hermès, écrite par install.sh (cf. _docs/vps-hermes.md). Écoute locale seulement : le seul chemin
+# depuis l'extérieur est le tunnel VPS-Hermes (metrics-vps.mydomain2.fr, jeton de service Access + Basic Auth).
+[Unit]
+Description=node_exporter (métriques du VPS pour harkesh)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/node_exporter \
+  --web.listen-address=127.0.0.1:9100 \
+  --web.config.file=%h/.config/node-exporter/web.yml \
+  --collector.systemd \
+  --no-collector.wifi --no-collector.infiniband --no-collector.nfs --no-collector.nfsd
+Restart=on-failure
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

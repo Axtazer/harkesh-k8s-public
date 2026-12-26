@@ -1,0 +1,41 @@
+[Unit]
+Description=Watts moyens du processeur (RAPL) pour node-exporter (cf. _docs/hote.md)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/harkesh-rapl/harkesh-rapl.py
+Restart=always
+RestartSec=30
+# root seulement pour lire energy_uj (0400) ; aucun autre droit.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadOnlyPaths=/sys/class/powercap
+ReadWritePaths=/var/lib/node_exporter/textfile
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+IPAddressDeny=any
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0022
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

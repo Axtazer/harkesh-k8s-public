@@ -1,0 +1,102 @@
+---
+# Maintainerr — repère ce qui a été vu / ce qui ne l'est plus (Jellyfin) et peut nettoyer via Sonarr,
+# Radarr et Seerr. Aucune règle de suppression au départ : tout se configure dans l'UI.
+# Pas de login intégré (l'UI affiche les clés API saisies) → derrière Cloudflare Access (politique
+# Login) uniquement, et seul cloudflared joint l'UI (networkpolicy.yaml). cf. _docs/apps/media-stack.md
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maintainerr
+  namespace: media
+  labels:
+    app: maintainerr
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: maintainerr
+  template:
+    metadata:
+      labels:
+        app: maintainerr
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # L'image tourne en node (1000:1000) et doit pouvoir écrire dans /opt/data (base SQLite + logs)
+        - name: fix-perms
+          image: busybox:latest@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+          command: ["sh", "-c", "chown -R 1000:1000 /opt/data"]
+          volumeMounts:
+            - name: data
+              mountPath: /opt/data
+      containers:
+        - name: maintainerr
+          image: ghcr.io/maintainerr/maintainerr:3.34.0@sha256:89dc965ed21a531b30580219ba3b9903bcc201427f8abf2efc5ff2b2ffec4e2f
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - containerPort: 6246
+              name: http
+          env:
+            - name: TZ
+              value: Europe/Paris
+            # Rapport d'usage anonyme hebdomadaire coupé
+            - name: TELEMETRY
+              value: "off"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /opt/data
+          # /api/health/ready vérifie aussi la base (même sonde que le HEALTHCHECK de l'image)
+          livenessProbe:
+            tcpSocket:
+              port: 6246
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /api/health/ready
+              port: 6246
+            initialDelaySeconds: 20
+            periodSeconds: 15
+      # Pas de montage des médias : les suppressions (une fois des règles activées) passent par
+      # Radarr/Sonarr/Jellyfin, jamais par Maintainerr directement.
+      volumes:
+        - name: data
+          hostPath:
+            path: /srv/appdata/maintainerr
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: maintainerr
+  namespace: media
+spec:
+  type: ClusterIP
+  selector:
+    app: maintainerr
+  ports:
+    - name: http
+      port: 6246
+      targetPort: 6246

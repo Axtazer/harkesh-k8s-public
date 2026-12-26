@@ -1,0 +1,355 @@
+---
+# Deny-all par défaut (ingress + egress) pour tous les pods du namespace authentik.
+# Les règles ci-dessous ré-ouvrent uniquement les flux connus :
+#   cloudflared              ─► authentik-server:9000 (auth.mydomain2.fr, routes.yaml)
+#   monitoring/grafana       ─► authentik-server:9000 (SSO Grafana : token + userinfo OIDC en interne)
+#   authentik-server/-worker ─► postgresql:5432 (AUTHENTIK_POSTGRESQL__HOST=postgresql)
+#   authentik-server         ─► Internet 443 (sources OAuth/SAML/OIDC, JWKS distants, captcha, HIBP)
+#   authentik-worker         ─► Internet 443 (vérif. de version, transports de notification
+#                                webhook — ex. ntfy.mydomain2.fr —, synchro providers/sources, blueprints OCI)
+#   tous                     ─► DNS (kube-system:53)
+# Pas de Redis (supprimé depuis authentik 2025.10, tout passe par PostgreSQL) ni de flux
+# direct server <-> worker. L'outpost embarqué tourne dans le pod server et parle au cœur
+# en local (loopback, non filtré). Pas d'accès à l'API K8s (automountServiceAccountToken: false
+# sur les 3 pods → pas d'intégration Kubernetes des outposts) : aucune CiliumNetworkPolicy requise.
+# Les avatars Gravatar sont chargés par le navigateur de l'utilisateur, pas par le pod.
+# Les apps clientes (OIDC) passent par l'URL publique auth.mydomain2.fr → Cloudflare → cloudflared,
+# donc couvertes par la règle d'ingress cloudflared ; aucune règle inter-namespace.
+# L'URL interne http://authentik-server.authentik.svc.cluster.local:9000 (_docs/services.md) n'est
+# ouverte qu'aux clients listés ci-dessus (Grafana). Un nouveau client OIDC qui fait son back-channel
+# (token/userinfo/JWKS) en interne ajoute ici un ingress ciblé depuis son namespace sur 9000/TCP,
+# avec l'egress miroir de son côté. Sinon il passe par l'URL publique (joignable depuis le cluster,
+# obligatoire pour un client qui vérifie l'issuer comme ArgoCD). cf. _docs/apps/authentik.md
+#   authentik-worker         ─► Internet 465 (SMTPS Resend : invitations, récupération, alertes)
+#   media/jellyfin           ─► authentik-ldap:6636 (LDAPS, plugin LDAP Authentication de Jellyfin)
+#   authentik-ldap           ─► authentik-server:9000 (outpost LDAP : API + websocket du cœur)
+# Non ouverts faute de consommateur : 9443 (https, absent de routes.yaml), 9300 (métriques,
+# aucun ServiceMonitor/VMServiceScrape), port 80 sortant (aucune URL http:// connue).
+# Les probes kubelet ne sont pas concernées (trafic depuis l'hôte, toujours autorisé par Cilium).
+# Diagnostic : kubectl exec -n kube-system ds/cilium -- hubble observe -n authentik --verdict DROPPED --follow
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-default-deny
+  namespace: authentik
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Résolution DNS (CoreDNS dans kube-system) pour tous les pods du namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-allow-egress-dns
+  namespace: authentik
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+---
+# connecteur cloudflared (namespace cloudflare-tunnel-ingress-controller) -> authentik-server:9000
+# Seul port exposé par routes.yaml (auth.mydomain2.fr). 9443 (https) n'a aucun consommateur.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-server-allow-ingress-cloudflared
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: authentik-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cloudflare-tunnel-ingress-controller
+          podSelector:
+            matchLabels:
+              app: controlled-cloudflared-connector
+      ports:
+        - port: 9000
+          protocol: TCP
+---
+# authentik-server + authentik-worker -> postgresql:5432 (interne au namespace)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-allow-egress-postgresql
+  namespace: authentik
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [authentik-server, authentik-worker]
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: postgresql
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+# postgresql accepte les connexions depuis server et worker (miroir de la règle ci-dessus)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgresql-allow-ingress-authentik
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: postgresql
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [authentik-server, authentik-worker]
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+# authentik-server -> internet 443 (sources OAuth/SAML/OIDC, JWKS distants, captcha, HIBP).
+# Exclut les plages privées pour ne pas réautoriser l'accès aux autres namespaces/services
+# du cluster ni au LAN. Ajouter 80 ici si une source/URL de métadonnées est en http://.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-server-allow-egress-internet
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: authentik-server
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+---
+# authentik-worker -> internet 443 (vérification de version, transports de notification
+# webhook — ntfy via https://ntfy.mydomain2.fr —, synchro SCIM/Google/Entra, blueprints OCI).
+# Les e-mails (Email stage, transport e-mail, `ak test_email`) sont envoyés par le worker :
+# SMTPS 465 vers smtp.resend.com (AUTHENTIK_EMAIL__*, authentik.yaml). Ajouter 80 si un webhook est en http://.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-worker-allow-egress-internet
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: authentik-worker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 465
+          protocol: TCP
+---
+# monitoring/grafana -> authentik-server:9000 (SSO Grafana : token_url / api_url internes).
+# Miroir de grafana-allow-egress-authentik (monitoring/networkpolicy.yaml).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-server-allow-ingress-grafana
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: authentik-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: grafana
+              app.kubernetes.io/instance: victoria-metrics-k8s-stack
+      ports:
+        - port: 9000
+          protocol: TCP
+---
+# media/jellyfin -> authentik-ldap:6636 (LDAPS : bind et recherche du plugin LDAP Authentication)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-ldap-allow-ingress-jellyfin
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: authentik-ldap
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: media
+          podSelector:
+            matchLabels:
+              app: jellyfin
+      ports:
+        - port: 6636
+          protocol: TCP
+---
+# authentik-ldap -> authentik-server:9000 (l'outpost récupère sa config et reste connecté en websocket)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-ldap-allow-egress-server
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: authentik-ldap
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: authentik-server
+      ports:
+        - port: 9000
+          protocol: TCP
+---
+# authentik-server accepte l'outpost LDAP (miroir de la règle ci-dessus)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-server-allow-ingress-ldap
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: authentik-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: authentik-ldap
+      ports:
+        - port: 9000
+          protocol: TCP
+---
+# comptes (web + synchro) -> authentik-server:9000 : OIDC et API du panel des comptes (web : jeton de la
+# personne connectée ; synchro : jeton lecture seule). Miroir de comptes/networkpolicy.yaml.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-server-allow-ingress-comptes
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: authentik-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: comptes
+          podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [comptes-web, comptes-synchro]
+      ports:
+        - port: 9000
+          protocol: TCP
+---
+# authentik-server -> comptes/comptes-web:8084 : conteneur image (réduction des photos de profil, politique
+# du flow harkesh-photo). Miroir de comptes-web-allow-ingress-image.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-server-allow-egress-comptes-image
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: authentik-server
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: comptes
+          podSelector:
+            matchLabels:
+              app: comptes-web
+      ports:
+        - port: 8084
+          protocol: TCP
+---
+# authentik-worker -> comptes/comptes-synchro:8081 : alerte webhook « un compte a changé » (blueprint
+# app-comptes.yaml), qui relance une synchro. Miroir de comptes-synchro-allow-ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authentik-worker-allow-egress-comptes
+  namespace: authentik
+spec:
+  podSelector:
+    matchLabels:
+      app: authentik-worker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: comptes
+          podSelector:
+            matchLabels:
+              app: comptes-synchro
+      ports:
+        - port: 8081
+          protocol: TCP

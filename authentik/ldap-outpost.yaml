@@ -1,0 +1,85 @@
+---
+# Outpost LDAP d'authentik : sert l'annuaire LDAP du provider « Provider for jellyfin » (blueprint
+# app-jellyfin.yaml) au plugin LDAP Authentication de Jellyfin. Déployé à la main (pas d'intégration
+# Kubernetes des outposts) ; parle au cœur par le Service interne. Jeton de l'outpost : Admin > Outposts >
+# ldap > « Voir les informations de déploiement », copié dans 1Password k8s-home/authentik-ldap (champ token).
+# Même version que authentik-server (Renovate les groupe). cf. _docs/apps/authentik.md
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: authentik-ldap
+  namespace: authentik
+spec:
+  itemPath: "vaults/k8s-home/items/authentik-ldap"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: authentik-ldap
+  namespace: authentik
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  selector:
+    matchLabels:
+      app: authentik-ldap
+  template:
+    metadata:
+      labels:
+        app: authentik-ldap
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ldap
+          image: ghcr.io/goauthentik/ldap:2026.11.1@sha256:883a8de66da87649d1332c57546cfe3d9d05c6bf0e6c76d1e961f70e1c8c4b61
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: AUTHENTIK_HOST
+              value: http://authentik-server.authentik.svc.cluster.local:9000
+            - name: AUTHENTIK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: authentik-ldap
+                  key: token
+            - name: TZ
+              value: Europe/Paris
+          ports:
+            - name: ldaps
+              containerPort: 6636
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          livenessProbe:
+            exec:
+              command: ["/ldap", "healthcheck"]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            exec:
+              command: ["/ldap", "healthcheck"]
+            periodSeconds: 10
+---
+# LDAPS uniquement (le port LDAP en clair 3389 n'est pas exposé)
+apiVersion: v1
+kind: Service
+metadata:
+  name: authentik-ldap
+  namespace: authentik
+spec:
+  selector:
+    app: authentik-ldap
+  ports:
+    - name: ldaps
+      port: 636
+      targetPort: 6636

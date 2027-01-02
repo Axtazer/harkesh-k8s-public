@@ -1,0 +1,7 @@
+# cf. _docs/vps-hermes.md
+[Unit]
+Description=Kairos : état des services vers Uptime Kuma (sondes Push)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/kairos-check.sh

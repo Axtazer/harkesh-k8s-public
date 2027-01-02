@@ -1,0 +1,453 @@
+---
+# Modèles d'e-mails maison d'authentik, en français, montés sur /templates/harkesh (server : rend les mails
+# envoyés depuis l'API/admin ; worker : valide le champ template des blueprints). Choisis par
+# « harkesh/<fichier>.html » ; la version texte (.txt du même nom) est utilisée si elle existe.
+# Tous héritent de harkesh/base.html (habillage commun). Aucun nom réel : les mails sont signés « Axtazer ». Aperçu et usage : _docs/apps/authentik.md
+#   premiere-connexion            étape harkesh-premiere-connexion-mail (lien d'activation, compte créé par l'admin)
+#   premiere-connexion-courte     étape harkesh-premiere-connexion-courte-mail (même lien, texte court)
+#   reinitialisation-mot-de-passe étape harkesh-reinitialisation-mail (même flow, texte « mot de passe oublié »)
+#   invitation-pelican            invitations du plugin Pelican (AUTHENTIK_SYNC_EMAIL_TEMPLATE, pelican/panel.yaml)
+#   invitation                    autres invitations (POST /stages/invitation/invitations/<pk>/send_email/
+#                                 avec template=harkesh/invitation.html) ; contexte : url, expires, host
+#   invitation-courte             variante courte (template=harkesh/invitation-courte.html)
+#   alerte                        transport default-email-transport (notifications cf-admin), contexte :
+#                                 title, body, key_value, link, source
+# Les durées ({{ expires|timeuntil }}) sont forcées en français ({% language "fr" %}), quelle que soit la
+# langue du compte. L'objet des invitations reste imposé en anglais par authentik.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: authentik-email-templates
+  namespace: authentik
+data:
+  base.html: |
+    <!DOCTYPE html>
+    <html lang="fr">
+      <head>
+        <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="color-scheme" content="light">
+        <title>{% block title %}axtazer{% endblock %}</title>
+        <style type="text/css">
+          body { margin: 0; padding: 0; background-color: #ffffff; }
+          a { color: #111111; }
+          .btn a { color: #ffffff !important; text-decoration: none; }
+        </style>
+      </head>
+      <body style="margin: 0; padding: 0; background-color: #ffffff; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; color: #222222;">
+        <div style="display: none; max-height: 0; overflow: hidden; opacity: 0;">{% block preheader %}{% endblock %}</div>
+        <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="background-color: #ffffff;">
+          <tr>
+            <td align="center" style="padding: 40px 24px;">
+              <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="max-width: 560px;">
+                <tr>
+                  <td style="padding: 0 0 22px 0; font-family: 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 13px; color: #111111;">
+                    <b>axtazer</b><span style="color: #999999;"> · {% block service %}comptes{% endblock %}</span>
+                  </td>
+                </tr>
+                {% block bar %}{% endblock %}
+                <tr>
+                  <td style="font-size: 15px; line-height: 1.6; color: #222222;">
+                    {% block content %}{% endblock %}
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding: 36px 0 0 0;">
+                    <div style="padding-top: 14px; border-top: 1px solid #e5e5e5;
+                      font-family: 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 11px; line-height: 1.7; color: #888888;">
+                      {% block sub_content %}{% endblock %}
+                      <p style="margin: 10px 0 0 0;">Mail automatique envoyé par auth.mydomain2.fr, ne réponds pas. Une question : contacte Axtazer.</p>
+                      <p style="margin: 10px 0 0 0;"><img src="cid:logo" alt="authentik" height="14" style="height: 14px; max-height: 14px; opacity: 0.5; border: 0;"></p>
+                    </div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </body>
+    </html>
+  premiere-connexion.html: |
+    {% extends "harkesh/base.html" %}
+    {% load humanize i18n %}
+
+    {% block title %}Active ton compte{% endblock %}
+    {% block preheader %}Ton compte {{ user.username }} t'attend : choisis ton mot de passe et ta double authentification.{% endblock %}
+
+    {% block content %}
+    <h1 style="margin: 0 0 16px 0; font-size: 22px; line-height: 1.3; font-weight: 700; color: #111111;">Salut {{ user.name|default:user.username }},</h1>
+    <p style="margin: 0 0 16px 0;">
+      Axtazer t'a créé un compte sur <strong>auth.mydomain2.fr</strong>. C'est ta connexion unique aux services Axtazer :
+      le même identifiant et le même mot de passe pour tout ce à quoi tu as accès
+      (Jellyfin, Nextcloud, le panel de jeux…).
+    </p>
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin: 0 0 22px 0; border-top: 1px solid #e5e5e5; border-bottom: 1px solid #e5e5e5;">
+      <tr>
+        <td style="padding: 10px 0; width: 38%; font-size: 14px; color: #666666;">Identifiant</td>
+        <td style="padding: 10px 0; font-family: 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 13px; color: #111111;">{{ user.username }}</td>
+      </tr>
+    </table>
+    <p style="margin: 0 0 8px 0;">Le bouton ci-dessous te fait faire trois choses :</p>
+    <ol style="margin: 0 0 24px 0; padding-left: 20px;">
+      <li>vérifier ton nom et ton e-mail ;</li>
+      <li>choisir ton mot de passe : 16 caractères minimum, avec majuscule, minuscule, chiffre et 2 caractères spéciaux ;</li>
+      <li>configurer la double authentification (une appli comme Google Authenticator, ou une passkey).</li>
+    </ol>
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" style="margin: 0 0 24px 0;">
+      <tr>
+        <td class="btn" style="border-radius: 4px; background-color: #111111;">
+          <a id="confirm" href="{{ url }}" rel="noopener noreferrer" target="_blank"
+             style="display: inline-block; padding: 12px 22px; font-size: 15px; font-weight: 600; color: #ffffff; text-decoration: none; border-radius: 4px;">Activer mon compte</a>
+        </td>
+      </tr>
+    </table>
+    <p style="margin: 0; font-size: 14px; color: #555555;">
+      Ensuite, sur chaque service, clique sur « Se connecter avec authentik » (ou laisse-toi rediriger).
+    </p>
+    {% endblock %}
+
+    {% block sub_content %}
+    <p style="margin: 0;">
+      Ce lien est personnel, utilisable une seule fois et valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}.<br>
+      Si tu ne t'attendais pas à ce message, ignore-le : sans ce lien, personne ne peut activer ton compte.
+    </p>
+    <p style="margin: 10px 0 0 0; word-break: break-all;">Le bouton ne marche pas ? Copie ce lien : <a href="{{ url }}" style="color: #888888;">{{ url }}</a></p>
+    {% endblock %}
+  premiere-connexion.txt: |
+    {% load humanize i18n %}{% autoescape off %}Salut {{ user.name|default:user.username }},
+
+    Axtazer t'a créé un compte sur auth.mydomain2.fr. C'est ta connexion unique aux services Axtazer :
+    le même identifiant et le même mot de passe pour tout ce à quoi tu as accès
+    (Jellyfin, Nextcloud, le panel de jeux…).
+
+    Ton identifiant : {{ user.username }}
+
+    Ce lien te fait faire trois choses :
+    1. vérifier ton nom et ton e-mail ;
+    2. choisir ton mot de passe : 16 caractères minimum, avec majuscule, minuscule, chiffre et 2 caractères spéciaux ;
+    3. configurer la double authentification (une appli comme Google Authenticator, ou une passkey).
+
+    {{ url }}
+
+    Ensuite, sur chaque service, clique sur « Se connecter avec authentik » (ou laisse-toi rediriger).
+
+    Ce lien est personnel, utilisable une seule fois et valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}.
+    Si tu ne t'attendais pas à ce message, ignore-le : sans ce lien, personne ne peut activer ton compte.
+
+    --
+    Mail automatique envoyé par auth.mydomain2.fr. Ne réponds pas : pour toute question, contacte Axtazer.
+    {% endautoescape %}
+  premiere-connexion-courte.html: |
+    {% extends "harkesh/base.html" %}
+    {% load humanize i18n %}
+
+    {% block title %}Active ton compte{% endblock %}
+    {% block preheader %}Ton compte mydomain2.fr est prêt : active-le en un clic.{% endblock %}
+
+    {% block content %}
+    <h1 style="margin: 0 0 16px 0; font-size: 22px; line-height: 1.3; font-weight: 700; color: #111111;">Salut {{ user.name|default:user.username }},</h1>
+    <p style="margin: 0 0 24px 0;">
+      Ton compte mydomain2.fr est prêt. Ton identifiant : <strong style="font-family: 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace;">{{ user.username }}</strong>.
+      Active-le pour choisir ton mot de passe et ta double authentification.
+    </p>
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" style="margin: 0 0 8px 0;">
+      <tr>
+        <td class="btn" style="border-radius: 4px; background-color: #111111;">
+          <a id="confirm" href="{{ url }}" rel="noopener noreferrer" target="_blank"
+             style="display: inline-block; padding: 12px 22px; font-size: 15px; font-weight: 600; color: #ffffff; text-decoration: none; border-radius: 4px;">Activer mon compte</a>
+        </td>
+      </tr>
+    </table>
+    {% endblock %}
+
+    {% block sub_content %}
+    <p style="margin: 0;">Lien personnel, à usage unique, valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}. Pas attendu ? Ignore ce mail.</p>
+    <p style="margin: 10px 0 0 0; word-break: break-all;">Le bouton ne marche pas ? Copie ce lien : <a href="{{ url }}" style="color: #888888;">{{ url }}</a></p>
+    {% endblock %}
+  premiere-connexion-courte.txt: |
+    {% load humanize i18n %}{% autoescape off %}Salut {{ user.name|default:user.username }},
+
+    Ton compte mydomain2.fr est prêt. Ton identifiant : {{ user.username }}.
+    Active-le pour choisir ton mot de passe et ta double authentification :
+    {{ url }}
+
+    Lien personnel, à usage unique, valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}. Pas attendu ? Ignore ce mail.
+
+    --
+    Mail automatique envoyé par auth.mydomain2.fr. Ne réponds pas : pour toute question, contacte Axtazer.
+    {% endautoescape %}
+  reinitialisation-mot-de-passe.html: |
+    {% extends "harkesh/base.html" %}
+    {% load humanize i18n %}
+
+    {% block title %}Nouveau mot de passe{% endblock %}
+    {% block preheader %}Lien pour choisir un nouveau mot de passe pour {{ user.username }}.{% endblock %}
+
+    {% block content %}
+    <h1 style="margin: 0 0 16px 0; font-size: 22px; line-height: 1.3; font-weight: 700; color: #111111;">Salut {{ user.name|default:user.username }},</h1>
+    <p style="margin: 0 0 16px 0;">
+      Une réinitialisation du mot de passe de ton compte <strong style="font-family: 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace;">{{ user.username }}</strong>
+      sur auth.mydomain2.fr a été demandée.
+    </p>
+    <p style="margin: 0 0 24px 0;">
+      Le bouton ci-dessous te fait choisir un nouveau mot de passe (16 caractères minimum, avec majuscule, minuscule,
+      chiffre et 2 caractères spéciaux), puis le confirmer avec ta double authentification (ton appli ou ta passkey).
+      Ton nom et ton e-mail te seront aussi présentés : laisse-les tels quels s'ils sont justes.
+    </p>
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" style="margin: 0 0 24px 0;">
+      <tr>
+        <td class="btn" style="border-radius: 4px; background-color: #111111;">
+          <a id="confirm" href="{{ url }}" rel="noopener noreferrer" target="_blank"
+             style="display: inline-block; padding: 12px 22px; font-size: 15px; font-weight: 600; color: #ffffff; text-decoration: none; border-radius: 4px;">Choisir un nouveau mot de passe</a>
+        </td>
+      </tr>
+    </table>
+    <p style="margin: 0; font-size: 14px; color: #555555;">
+      Tu as perdu ton appli de double authentification ? Ce lien ne suffira pas : contacte Axtazer pour la remettre à zéro.
+    </p>
+    {% endblock %}
+
+    {% block sub_content %}
+    <p style="margin: 0;">
+      Ce lien est personnel, utilisable une seule fois et valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}.<br>
+      <strong>Tu n'as rien demandé ?</strong> Ignore ce mail : ton mot de passe actuel reste valable. Si ça se répète, préviens Axtazer.
+    </p>
+    <p style="margin: 10px 0 0 0; word-break: break-all;">Le bouton ne marche pas ? Copie ce lien : <a href="{{ url }}" style="color: #888888;">{{ url }}</a></p>
+    {% endblock %}
+  reinitialisation-mot-de-passe.txt: |
+    {% load humanize i18n %}{% autoescape off %}Salut {{ user.name|default:user.username }},
+
+    Une réinitialisation du mot de passe de ton compte {{ user.username }} sur auth.mydomain2.fr a été demandée.
+
+    Ce lien te fait choisir un nouveau mot de passe (16 caractères minimum, avec majuscule, minuscule,
+    chiffre et 2 caractères spéciaux), puis le confirmer avec ta double authentification (ton appli ou ta passkey).
+    Ton nom et ton e-mail te seront aussi présentés : laisse-les tels quels s'ils sont justes.
+
+    {{ url }}
+
+    Tu as perdu ton appli de double authentification ? Ce lien ne suffira pas : contacte Axtazer pour la remettre à zéro.
+
+    Ce lien est personnel, utilisable une seule fois et valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}.
+    Tu n'as rien demandé ? Ignore ce mail : ton mot de passe actuel reste valable. Si ça se répète, préviens Axtazer.
+
+    --
+    Mail automatique envoyé par auth.mydomain2.fr. Ne réponds pas : pour toute question, contacte Axtazer.
+    {% endautoescape %}
+  invitation-pelican.html: |
+    {% extends "harkesh/base.html" %}
+    {% load humanize i18n %}
+
+    {% block title %}Invitation au panel de jeux{% endblock %}
+    {% block service %}jeux{% endblock %}
+    {% block preheader %}Axtazer t'invite sur panel.mydomain2.fr : crée ton compte en deux minutes.{% endblock %}
+
+    {% block content %}
+    <h1 style="margin: 0 0 6px 0; font-size: 22px; line-height: 1.3; font-weight: 700; color: #111111;">Salut,</h1>
+    <p style="margin: 0 0 16px 0; font-size: 13px; color: #888888;">(L'objet du mail est en anglais, c'est bien une invitation d'Axtazer.)</p>
+    <p style="margin: 0 0 16px 0;">
+      Tu as été invité sur le panel de jeux <strong>panel.mydomain2.fr</strong>.
+      La connexion passe par <strong>auth.mydomain2.fr</strong>, le compte unique des services Axtazer.
+    </p>
+    <p style="margin: 0 0 24px 0;">
+      Le bouton ci-dessous te permet de créer ce compte : choisis ton mot de passe
+      (16 caractères minimum, dont 2 caractères spéciaux), puis configure la double authentification
+      (une appli comme Google Authenticator, ou une passkey).
+    </p>
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" style="margin: 0 0 24px 0;">
+      <tr>
+        <td class="btn" style="border-radius: 4px; background-color: #111111;">
+          <a id="confirm" href="{{ url }}" rel="noopener noreferrer" target="_blank"
+             style="display: inline-block; padding: 12px 22px; font-size: 15px; font-weight: 600; color: #ffffff; text-decoration: none; border-radius: 4px;">Créer mon compte</a>
+        </td>
+      </tr>
+    </table>
+    <p style="margin: 0; font-size: 14px; color: #555555;">
+      Ensuite, sur <a href="https://panel.mydomain2.fr">panel.mydomain2.fr</a>, clique sur « authentik ».
+    </p>
+    {% endblock %}
+
+    {% block sub_content %}
+    <p style="margin: 0;">
+      Ce lien est personnel, utilisable une seule fois et valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}.<br>
+      Si tu ne t'attendais pas à ce message, ignore-le.
+    </p>
+    <p style="margin: 10px 0 0 0; word-break: break-all;">Le bouton ne marche pas ? Copie ce lien : <a href="{{ url }}" style="color: #888888;">{{ url }}</a></p>
+    {% endblock %}
+  invitation-pelican.txt: |
+    {% load humanize i18n %}{% autoescape off %}Salut,
+    (L'objet du mail est en anglais, c'est bien une invitation d'Axtazer.)
+
+    Tu as été invité sur le panel de jeux panel.mydomain2.fr.
+    La connexion passe par auth.mydomain2.fr, le compte unique des services Axtazer.
+
+    Ce lien te permet de créer ce compte : choisis ton mot de passe
+    (16 caractères minimum, dont 2 caractères spéciaux), puis configure la double authentification
+    (une appli comme Google Authenticator, ou une passkey) :
+    {{ url }}
+
+    Ensuite, sur https://panel.mydomain2.fr, clique sur « authentik ».
+
+    Ce lien est personnel, utilisable une seule fois et valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}.
+    Si tu ne t'attendais pas à ce message, ignore-le.
+
+    --
+    Mail automatique envoyé par auth.mydomain2.fr. Ne réponds pas : pour toute question, contacte Axtazer.
+    {% endautoescape %}
+  invitation.html: |
+    {% extends "harkesh/base.html" %}
+    {% load humanize i18n %}
+
+    {% block title %}Invitation{% endblock %}
+    {% block preheader %}Axtazer t'invite à créer ton compte sur auth.mydomain2.fr.{% endblock %}
+
+    {% block content %}
+    <h1 style="margin: 0 0 6px 0; font-size: 22px; line-height: 1.3; font-weight: 700; color: #111111;">Salut,</h1>
+    <p style="margin: 0 0 16px 0; font-size: 13px; color: #888888;">(L'objet du mail est en anglais, c'est bien une invitation d'Axtazer.)</p>
+    <p style="margin: 0 0 16px 0;">
+      Axtazer t'invite à créer ton compte sur <strong>auth.mydomain2.fr</strong>. C'est la connexion unique des services Axtazer :
+      un seul identifiant et un seul mot de passe pour tout ce qui t'est partagé.
+    </p>
+    <p style="margin: 0 0 8px 0;">Le bouton ci-dessous te fait :</p>
+    <ol style="margin: 0 0 24px 0; padding-left: 20px;">
+      <li>choisir ton mot de passe : 16 caractères minimum, avec majuscule, minuscule, chiffre et 2 caractères spéciaux ;</li>
+      <li>configurer la double authentification (une appli comme Google Authenticator, ou une passkey).</li>
+    </ol>
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" style="margin: 0 0 24px 0;">
+      <tr>
+        <td class="btn" style="border-radius: 4px; background-color: #111111;">
+          <a id="confirm" href="{{ url }}" rel="noopener noreferrer" target="_blank"
+             style="display: inline-block; padding: 12px 22px; font-size: 15px; font-weight: 600; color: #ffffff; text-decoration: none; border-radius: 4px;">Créer mon compte</a>
+        </td>
+      </tr>
+    </table>
+    <p style="margin: 0; font-size: 14px; color: #555555;">
+      Une fois ton compte créé, tu retrouves tes services sur <a href="https://auth.mydomain2.fr">auth.mydomain2.fr</a>.
+    </p>
+    {% endblock %}
+
+    {% block sub_content %}
+    <p style="margin: 0;">
+      Cette invitation est personnelle, utilisable une seule fois{% if expires %} et valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}{% endif %}.<br>
+      Si tu ne t'attendais pas à ce message, ignore-le.
+    </p>
+    <p style="margin: 10px 0 0 0; word-break: break-all;">Le bouton ne marche pas ? Copie ce lien : <a href="{{ url }}" style="color: #888888;">{{ url }}</a></p>
+    {% endblock %}
+  invitation.txt: |
+    {% load humanize i18n %}{% autoescape off %}Salut,
+    (L'objet du mail est en anglais, c'est bien une invitation d'Axtazer.)
+
+    Axtazer t'invite à créer ton compte sur auth.mydomain2.fr. C'est la connexion unique des services Axtazer :
+    un seul identifiant et un seul mot de passe pour tout ce qui t'est partagé.
+
+    Ce lien te fait :
+    1. choisir ton mot de passe : 16 caractères minimum, avec majuscule, minuscule, chiffre et 2 caractères spéciaux ;
+    2. configurer la double authentification (une appli comme Google Authenticator, ou une passkey).
+
+    {{ url }}
+
+    Une fois ton compte créé, tu retrouves tes services sur https://auth.mydomain2.fr.
+
+    Cette invitation est personnelle, utilisable une seule fois{% if expires %} et valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}{% endif %}.
+    Si tu ne t'attendais pas à ce message, ignore-le.
+
+    --
+    Mail automatique envoyé par auth.mydomain2.fr. Ne réponds pas : pour toute question, contacte Axtazer.
+    {% endautoescape %}
+  invitation-courte.html: |
+    {% extends "harkesh/base.html" %}
+    {% load humanize i18n %}
+
+    {% block title %}Invitation{% endblock %}
+    {% block preheader %}Axtazer t'invite à créer ton compte mydomain2.fr.{% endblock %}
+
+    {% block content %}
+    <h1 style="margin: 0 0 6px 0; font-size: 22px; line-height: 1.3; font-weight: 700; color: #111111;">Salut,</h1>
+    <p style="margin: 0 0 16px 0; font-size: 13px; color: #888888;">(L'objet du mail est en anglais, c'est bien une invitation d'Axtazer.)</p>
+    <p style="margin: 0 0 24px 0;">
+      Axtazer t'invite à créer ton compte sur <strong>mydomain2.fr</strong>.
+    </p>
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" style="margin: 0 0 8px 0;">
+      <tr>
+        <td class="btn" style="border-radius: 4px; background-color: #111111;">
+          <a id="confirm" href="{{ url }}" rel="noopener noreferrer" target="_blank"
+             style="display: inline-block; padding: 12px 22px; font-size: 15px; font-weight: 600; color: #ffffff; text-decoration: none; border-radius: 4px;">Créer mon compte</a>
+        </td>
+      </tr>
+    </table>
+    {% endblock %}
+
+    {% block sub_content %}
+    <p style="margin: 0;">Invitation personnelle, à usage unique{% if expires %}, valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}{% endif %}. Pas attendu ? Ignore ce mail.</p>
+    <p style="margin: 10px 0 0 0; word-break: break-all;">Le bouton ne marche pas ? Copie ce lien : <a href="{{ url }}" style="color: #888888;">{{ url }}</a></p>
+    {% endblock %}
+  invitation-courte.txt: |
+    {% load humanize i18n %}{% autoescape off %}Salut,
+    (L'objet du mail est en anglais, c'est bien une invitation d'Axtazer.)
+
+    Axtazer t'invite à créer ton compte sur mydomain2.fr :
+    {{ url }}
+
+    Invitation personnelle, à usage unique{% if expires %}, valable {% language "fr" %}{{ expires|timeuntil }}{% endlanguage %}{% endif %}. Pas attendu ? Ignore ce mail.
+
+    --
+    Mail automatique envoyé par auth.mydomain2.fr. Ne réponds pas : pour toute question, contacte Axtazer.
+    {% endautoescape %}
+  alerte.html: |
+    {% extends "harkesh/base.html" %}
+
+    {% block title %}Alerte authentik{% endblock %}
+    {% block preheader %}{{ title }}{% endblock %}
+    {% block service %}alerte authentik{% endblock %}
+    {% block bar %}<tr><td style="height: 3px; background-color: #c0392b; font-size: 0; line-height: 0;">&nbsp;</td></tr>
+    <tr><td style="height: 22px; font-size: 0; line-height: 0;">&nbsp;</td></tr>{% endblock %}
+
+    {% block content %}
+    <p style="margin: 0 0 8px 0; font-family: 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 12px; font-weight: 700; color: #c0392b;">● ALERTE</p>
+    <h1 style="margin: 0 0 16px 0; font-size: 22px; line-height: 1.3; font-weight: 700; color: #111111;">{{ title|default:"notification" }}</h1>
+    <p style="margin: 0 0 20px 0; white-space: pre-line;">{{ body }}</p>
+    {% if key_value %}
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%"
+      style="margin: 0 0 24px 0; background-color: #111111; border-radius: 4px; font-family: 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 12.5px; line-height: 1.7;">
+      <tr><td colspan="2" style="height: 8px; font-size: 0; line-height: 0;">&nbsp;</td></tr>
+      {% for key, value in key_value.items %}
+      <tr>
+        <td valign="top" style="padding: 2px 18px 2px 16px; width: 1%; color: #9a9a9a; white-space: nowrap;">{{ key }}</td>
+        <td valign="top" style="padding: 2px 16px 2px 0; color: #e8e8e8; word-break: break-all;">{{ value }}</td>
+      </tr>
+      {% endfor %}
+      <tr><td colspan="2" style="height: 8px; font-size: 0; line-height: 0;">&nbsp;</td></tr>
+    </table>
+    {% endif %}
+    {% if link %}
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" style="margin: 0 0 8px 0;">
+      <tr>
+        <td class="btn" style="border-radius: 4px; background-color: #111111;">
+          <a href="{{ link.target }}" rel="noopener noreferrer" target="_blank"
+             style="display: inline-block; padding: 12px 22px; font-size: 15px; font-weight: 600; color: #ffffff; text-decoration: none; border-radius: 4px;">
+            {{ link.label|default:"Ouvrir dans authentik" }}</a>
+        </td>
+      </tr>
+    </table>
+    {% endif %}
+    <p style="margin: 16px 0 0 0; font-size: 13px; color: #555555;">
+      Détail de l'événement : <a href="https://auth.mydomain2.fr/if/admin/#/events/log">Admin &gt; Événements &gt; Journaux</a>.
+    </p>
+    {% endblock %}
+
+    {% block sub_content %}
+    <p style="margin: 0;">
+      Envoyé au groupe cf-admin{% if source %} par le transport <code>{{ source.from }}</code>{% endif %}.
+    </p>
+    {% endblock %}
+  alerte.txt: |
+    {% autoescape off %}ALERTE AUTHENTIK : {{ title|default:"notification" }}
+
+    {{ body }}
+    {% if key_value %}
+    {% for key, value in key_value.items %}{{ key }} : {{ value }}
+    {% endfor %}{% endif %}{% if link %}
+    {{ link.label|default:"Ouvrir dans authentik" }} : {{ link.target }}
+    {% endif %}
+    Détail : https://auth.mydomain2.fr/if/admin/#/events/log
+    Envoyé au groupe cf-admin{% if source %} par le transport {{ source.from }}{% endif %}.
+    {% endautoescape %}

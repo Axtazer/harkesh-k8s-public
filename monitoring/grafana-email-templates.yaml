@@ -1,0 +1,131 @@
+---
+# Cadre HTML des mails d'alerte Grafana (contact point « mail » de monitoring/grafana-alerting.yaml : VPS Hermès
+# ou ntfy injoignable). Monté dans /usr/share/grafana/public/emails-harkesh/ (extraConfigmapMounts,
+# argocd/victoria-metrics-k8s-stack.yaml) ; [emails] templates_pattern le charge APRÈS emails/*.html, donc il
+# remplace le modèle d'origine de Grafana du même nom. Pas d'interpolation des variables d'env ici (ce n'est
+# pas un fichier de provisioning). cf. _docs/monitoring.md#mail-de-secours
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-email-templates
+  namespace: monitoring
+data:
+  ng_alert_notification.html: |
+    {{- /*
+      Cadre des mails d'alerte Grafana (contact point « mail » : VPS Hermès ou ntfy injoignable).
+      Remplace le modèle d'origine de Grafana (public/emails/ng_alert_notification.html), cf. _docs/monitoring.md#mail-de-secours.
+      Style commun des mails Axtazer (en-tête et détails en police machine, liseré rouge/vert, bloc journal noir).
+      Annotations lues sur la règle : summary, description, retabli (titre du retour à la normale), touches,
+      mesure (texte de la requête), graphe (titre du graphique ; sans elle, pas de barre).
+      Graphique : capture du panneau lié à la règle (__dashboardUid__/__panelId__, service de rendu) si Grafana a pu
+      la faire ; sinon barre de 6 h dessinée en HTML à partir des valeurs ci-dessous.
+      Valeurs lues : A (mesure), B01…B12 (part du temps où ça répond, tranches de 30 min, B12 = la plus récente,
+      -1 = pas de mesure), D6 / D24 (dispo en %).
+    */ -}}
+    <!doctype html>
+    <html lang="fr">
+    <head>
+    <title>{{ Subject .Subject .TemplateData "{{ .Title }}" }}</title>
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="supported-color-schemes" content="light">
+    </head>
+    <body style="margin:0;padding:0;background:#ffffff;">
+    {{- range .Alerts.Firing }}{{ template "harkesh.alerte" . }}{{ end }}
+    {{- range .Alerts.Resolved }}{{ template "harkesh.alerte" . }}{{ end }}
+    </body>
+    </html>
+
+    {{- define "harkesh.alerte" }}
+    {{- $ko := eq .Status "firing" }}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#ffffff;"><tr><td align="center" style="padding:40px 24px;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;">
+    <tr><td style="font-family:'SFMono-Regular',Menlo,Consolas,'Liberation Mono',monospace;padding:0 0 22px;font-size:13px;color:#111111;"><b>axtazer</b><span style="color:#999999;
+      "> · alertes harkesh</span></td></tr>
+    {{- if $ko }}
+    <tr><td style="height:3px;background:#c0392b;font-size:0;line-height:0;">&nbsp;</td></tr>
+    {{- else }}
+    <tr><td style="height:3px;background:#2e9e5b;font-size:0;line-height:0;">&nbsp;</td></tr>
+    {{- end }}
+    <tr><td style="height:22px;"></td></tr>
+    <tr><td style="font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;font-size:15px;line-height:1.6;color:#222222;">
+    {{- if $ko }}
+    <p style="font-family:'SFMono-Regular',Menlo,Consolas,'Liberation Mono',monospace;margin:0 0 8px;font-size:12px;font-weight:700;color:#c0392b;">● ALERTE</p>
+    <p style="margin:0 0 6px;font-size:22px;line-height:1.3;font-weight:700;color:#111111;">{{ .Labels.alertname }}</p>
+    <p style="margin:0 0 18px;">{{ .Annotations.summary }}</p>
+    {{- else }}
+    <p style="font-family:'SFMono-Regular',Menlo,Consolas,'Liberation Mono',monospace;margin:0 0 8px;font-size:12px;font-weight:700;color:#2e9e5b;">● RÉTABLI</p>
+    <p style="margin:0 0 6px;font-size:22px;line-height:1.3;font-weight:700;color:#111111;">{{ or .Annotations.retabli (printf "Rétabli : %s" .Labels.alertname) }}</p>
+    <p style="margin:0 0 18px;">Les alertes ntfy émises pendant la panne sont perdues : regarde dans Grafana ce qui s'est passé entre-temps.</p>
+    {{- end }}
+    <pre style="font-family:'SFMono-Regular',Menlo,Consolas,'Liberation Mono',monospace;font-size:12.5px;line-height:1.7;background:#111111;color:#e8e8e8;border-radius:4px;
+      padding:14px 16px;margin:0 0 22px;white-space:pre-wrap;">
+    {{- if $ko -}}
+    {{ dateInZone "02/01 15:04" now "Europe/Paris" }}  {{ .Labels.alertname }}
+    depuis     {{ dateInZone "15:04" .StartsAt "Europe/Paris" }} ({{ template "harkesh.duree" ((now).Sub .StartsAt) }})
+    {{- else -}}
+    {{ dateInZone "02/01 15:04" .EndsAt "Europe/Paris" }}  rétabli
+    panne      {{ dateInZone "15:04" .StartsAt "Europe/Paris" }} → {{ dateInZone "15:04" .EndsAt "Europe/Paris" }} ({{ template "harkesh.duree" (.EndsAt.Sub .StartsAt) }})
+    {{- end }}
+    {{- with .Annotations.mesure }}
+    mesure     {{ . }} = {{ index $.Values "A" | printf "%.0f" }}{{ end }}
+    {{- with .Annotations.touches }}
+    {{ if $ko }}touchés    {{ else }}à vérifier {{ end }}{{ . }}{{ end }}</pre>
+    {{- if or .EmbeddedImage (and .Annotations.graphe (gt (len .Values) 2)) }}{{ template "harkesh.graphe" . }}{{ end }}
+    {{- if and $ko .Annotations.description }}
+    <p style="margin:22px 0 0;">{{ .Annotations.description }}</p>
+    {{- end }}
+    <table role="presentation" cellpadding="0" cellspacing="0" style="margin:24px 0 0;"><tr><td style="background:#111111;border-radius:4px;
+      "><a href="{{ .GeneratorURL }}" style="display:inline-block;padding:12px 22px;color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;
+      font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;">Ouvrir l'alerte dans Grafana</a></td></tr></table>
+    <p style="font-family:'SFMono-Regular',Menlo,Consolas,'Liberation Mono',monospace;margin:36px 0 0;padding-top:14px;border-top:1px solid #e5e5e5;font-size:11px;line-height:1.7;
+      color:#888888;">Envoyé par Grafana, par mail parce que ntfy ne peut pas annoncer sa propre panne.<br>Mail automatique, ne réponds pas.<br><span style="word-break:break-all;
+      ">{{ .GeneratorURL }}</span></p>
+    </td></tr></table></td></tr></table>
+    {{- end }}
+
+    {{- /* Durée lisible : « 17 min », « 2 h 05 » */ -}}
+    {{- define "harkesh.duree" }}{{ $m := div (int64 .Seconds) 60 }}{{ if lt $m 60 }}{{ $m }} min{{ else }}{{ div $m 60 }} h {{ mod $m 60 | printf "%02d" }}{{ end }}{{ end }}
+
+    {{- define "harkesh.graphe" }}
+    <p style="font-family:'SFMono-Regular',Menlo,Consolas,'Liberation Mono',monospace;margin:0 0 8px;font-size:12px;color:#555555;
+      ">{{ .Annotations.graphe }}{{ if not .EmbeddedImage }} (tranches de 30 min){{ end }}</p>
+    {{- if .EmbeddedImage }}
+    <img alt="Graphique du panneau Grafana lié à l'alerte" src="cid:{{ .EmbeddedImage }}" width="560" style="display:block;width:100%;max-width:560px;height:auto;
+      border:1px solid #e5e5e5;border-radius:4px;">
+    {{- else }}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="table-layout:fixed;"><tr>
+    {{- range (list "B01" "B02" "B03" "B04" "B05" "B06" "B07" "B08" "B09" "B10" "B11" "B12") }}{{ $v := index $.Values . }}
+    <td style="width:8.33%;padding:0 1px;">
+    {{- if lt $v 0.0 -}}<div style="height:28px;background:#d5d5d5;border-radius:2px;font-size:0;line-height:0;">&nbsp;</div>
+    {{- else if ge $v 0.999 -}}<div style="height:28px;background:#2e9e5b;border-radius:2px;font-size:0;line-height:0;">&nbsp;</div>
+    {{- else if le $v 0.001 -}}<div style="height:28px;background:#c0392b;border-radius:2px;font-size:0;line-height:0;">&nbsp;</div>
+    {{- else -}}<div style="height:28px;background:#e0a030;border-radius:2px;font-size:0;line-height:0;">&nbsp;</div>
+    {{- end }}</td>
+    {{- end }}
+    </tr></table>
+    {{- $fin := now }}{{ if ne .Status "firing" }}{{ $fin = .EndsAt }}{{ end }}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-family:'SFMono-Regular',Menlo,Consolas,'Liberation Mono',monospace;font-size:11px;color:#999999;
+      margin:4px 0 0;"><tr><td>{{ dateInZone "15:04" (dateModify "-6h" $fin) "Europe/Paris" }}</td><td align="right">{{ dateInZone "15:04" $fin "Europe/Paris" }}</td></tr></table>
+    <p style="font-family:'SFMono-Regular',Menlo,Consolas,'Liberation Mono',monospace;margin:6px 0 0;font-size:11px;color:#888888;"><span style="color:#2e9e5b;">■</span> répond &nbsp;
+       <span style="color:#e0a030;">■</span> coupures &nbsp; <span style="color:#c0392b;">■</span> muet &nbsp; <span style="color:#d5d5d5;">■</span> pas de mesure</p>
+    {{- end }}
+    {{- if gt (len .Values) 2 }}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:18px 0 0;"><tr>
+    {{- if eq .Status "firing" }}
+    {{ template "harkesh.chiffre" (list "en alerte depuis" ((now).Sub .StartsAt)) }}
+    {{- else }}
+    {{ template "harkesh.chiffre" (list "durée de la panne" (.EndsAt.Sub .StartsAt)) }}
+    {{- end }}
+    {{ template "harkesh.chiffre" (list "dispo 6 h" (index .Values "D6")) }}
+    {{ template "harkesh.chiffre" (list "dispo 24 h" (index .Values "D24")) }}
+    </tr></table>
+    {{- end }}
+    {{- end }}
+
+    {{- /* Case chiffrée : (list libellé valeur), valeur = durée ou pourcentage */ -}}
+    {{- define "harkesh.chiffre" }}{{ $v := index . 1 }}<td style="padding:10px 12px;border:1px solid #e5e5e5;vertical-align:top;width:33%;
+      "><div style="font-family:'SFMono-Regular',Menlo,Consolas,'Liberation Mono',monospace;font-size:11px;color:#888888;">{{ index . 0 }}</div><div style="font-size:17px;
+      font-weight:700;color:#111111;margin-top:2px;">
+    {{- if kindIs "float64" $v }}{{ if lt $v 0.0 }}–{{ else }}{{ $v | printf "%.1f %%" | replace "." "," }}{{ end }}{{ else }}{{ template "harkesh.duree" $v }}{{ end }}</div></td>{{ end }}

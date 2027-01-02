@@ -1,0 +1,10 @@
+# cf. _docs/vps-hermes.md — toutes les 2 min ; les sondes Push de Kuma attendent un signal toutes les 5 min.
+[Unit]
+Description=Kairos : état des services vers Uptime Kuma
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

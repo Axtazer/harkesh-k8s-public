@@ -1,0 +1,113 @@
+---
+# kubernetes-mcp-server (containers/kubernetes-mcp-server) — lecture du cluster pour Claude.
+# Trois verrous, du plus fort au plus faible :
+#   1. RBAC (rbac.yaml) : view + lecture cluster, aucun droit sur les Secrets ni exec.
+#   2. read_only = true : seuls les outils marqués readOnlyHint sont exposés (pas de create/delete/exec/run).
+#   3. denied_resources : Secret refusé côté serveur (cache aussi le type) ; ne remplace pas le RBAC.
+# Toolset « core » seul : « helm » lit les releases, stockées dans des Secrets ; « config » affiche le kubeconfig.
+# Aucune adresse publique : le portail MCP Cloudflare l'appelle en réseau privé (route hostname du tunnel). cf. _docs/apps/mcp.md
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubernetes-mcp-config
+  namespace: mcp
+data:
+  config.toml: |
+    port = "8080"
+    read_only = true
+    toolsets = ["core"]
+    cluster_provider_strategy = "in-cluster"
+    stateless = true
+
+    [[denied_resources]]
+    group = ""
+    version = "v1"
+    kind = "Secret"
+
+    [[denied_resources]]
+    group = "rbac.authorization.k8s.io"
+    version = "v1"
+    kind = ""
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubernetes-mcp
+  namespace: mcp
+  labels:
+    app: kubernetes-mcp
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  selector:
+    matchLabels:
+      app: kubernetes-mcp
+  template:
+    metadata:
+      labels:
+        app: kubernetes-mcp
+      annotations:
+        # Redémarre le pod quand config.toml change (à mettre à jour à la main avec la ConfigMap)
+        harkesh/config-version: "1"
+    spec:
+      serviceAccountName: kubernetes-mcp
+      # Exception à la règle du dépôt : SEUL pod qui lit l'API Kubernetes (droits dans rbac.yaml)
+      automountServiceAccountToken: true
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kubernetes-mcp
+          image: quay.io/containers/kubernetes_mcp_server:v0.2.0@sha256:2435ffc744a763df4df29369b222ff4dac98a23ac10493ecf464b7ececd483e0
+          args: ["--config", "/etc/kubernetes-mcp-server/config.toml"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kubernetes-mcp-server
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: kubernetes-mcp-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubernetes-mcp
+  namespace: mcp
+spec:
+  selector:
+    app: kubernetes-mcp
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

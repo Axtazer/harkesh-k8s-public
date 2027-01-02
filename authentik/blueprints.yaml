@@ -1,0 +1,2928 @@
+---
+# Blueprints authentik versionnés (montés dans le worker sur /blueprints/custom, découverts et
+# réappliqués à chaque modification du fichier). La config d'authentik vit en base : ces fichiers en fixent l'état
+# attendu, objet par objet. cf. _docs/apps/authentik.md
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: authentik-blueprints
+  namespace: authentik
+data:
+  password-policy.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    version: 1
+    metadata:
+      name: harkesh - Politique de mot de passe
+    entries:
+      # Le blueprint par défaut « Default - Password change flow » remet length_min à 8 quand il est
+      # réappliqué : il est désactivé à la main (Admin > Blueprints, ou API PATCH enabled=false).
+      # Pas d'entrée authentik_blueprints.blueprintinstance ici : sa validation attend une tâche du
+      # worker depuis le worker lui-même → ResultTimeout et blueprint en échec. cf. _docs/apps/authentik.md
+      - model: authentik_policies_password.passwordpolicy
+        identifiers:
+          name: default-password-change-password-policy
+        attrs:
+          password_field: password
+          check_static_rules: true
+          length_min: 16
+          amount_uppercase: 1
+          amount_lowercase: 1
+          amount_digits: 1
+          amount_symbols: 2
+          check_have_i_been_pwned: true
+          hibp_allowed_count: 0
+          check_zxcvbn: true
+          zxcvbn_score_threshold: 3
+          error_message: >-
+            16 caractères minimum, dont au moins 2 caractères spéciaux, 1 majuscule,
+            1 minuscule et 1 chiffre. Le mot de passe ne doit pas figurer dans une fuite connue.
+  security.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # A2F obligatoire + anti brute force sur le flow de connexion. cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - Sécurité de la connexion
+    entries:
+      - model: authentik_stages_authenticator_validate.authenticatorvalidatestage
+        identifiers:
+          name: default-authentication-mfa-validation
+        attrs:
+          # Un compte sans A2F doit en configurer une à sa connexion
+          not_configured_action: configure
+          device_classes: [static, totp, webauthn]
+          configuration_stages:
+            - !Find [authentik_stages_authenticator_totp.authenticatortotpstage, [name, default-authenticator-totp-setup]]
+            - !Find [authentik_stages_authenticator_static.authenticatorstaticstage, [name, default-authenticator-static-setup]]
+            - !Find [authentik_stages_authenticator_webauthn.authenticatorwebauthnstage, [name, default-authenticator-webauthn-setup]]
+          last_auth_threshold: seconds=0
+          webauthn_user_verification: preferred
+      - model: authentik_policies_reputation.reputationpolicy
+        identifiers:
+          name: anti-bruteforce-reputation
+        attrs:
+          check_ip: true
+          check_username: true
+          threshold: -5
+      # Le flow est déclaré ici (sans attributs, rien n'est modifié) pour être référencé par !KeyOf :
+      # une liaison cible le pbm_uuid du flow, que seul !KeyOf renvoie (!Find renvoie flow_uuid,
+      # la liaison existante n'est alors pas retrouvée → erreur « must make a unique set »)
+      - model: authentik_flows.flow
+        id: flow
+        identifiers:
+          slug: default-authentication-flow
+      # negate obligatoire : une politique de réputation PASSE quand le score est sous le seuil ;
+      # sans negate elle refuse tout le monde
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf flow
+          policy: !Find [authentik_policies_reputation.reputationpolicy, [name, anti-bruteforce-reputation]]
+        attrs:
+          negate: true
+          enabled: true
+      # Comptes admin (groupe cf-admin) : clé d'accès (WebAuthn) obligatoire, codes de secours comme seul
+      # recours ; pas de TOTP (vulnérable à l'hameçonnage). Les autres comptes gardent l'étape A2F par
+      # défaut. Secours si bloqué : cf. _docs/apps/authentik.md (ak create_recovery_key).
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-is-admin
+        identifiers:
+          name: harkesh-compte-admin
+        attrs:
+          expression: |
+            plan = request.context.get("flow_plan")
+            if plan and plan.context.get("auth_method") == "auth_webauthn_pwl":
+                return False
+            user = request.context.get("pending_user")
+            return bool(user and user.pk and user.ak_groups.filter(name="cf-admin").exists())
+      - model: authentik_stages_authenticator_validate.authenticatorvalidatestage
+        id: stage-mfa-admin
+        identifiers:
+          name: harkesh-mfa-admin
+        attrs:
+          # Pas de configuration à la connexion : un admin sans clé ni codes est refusé (sinon un mot de
+          # passe volé suffirait à enregistrer sa propre clé)
+          not_configured_action: deny
+          device_classes: [webauthn, static]
+          last_auth_threshold: seconds=0
+          webauthn_user_verification: required
+      # Étape A2F par défaut : seulement pour les comptes non admin (mode all + politique niée)
+      - model: authentik_flows.flowstagebinding
+        id: binding-mfa-default
+        identifiers:
+          target: !KeyOf flow
+          stage: !Find [authentik_stages_authenticator_validate.authenticatorvalidatestage, [name, default-authentication-mfa-validation]]
+        attrs:
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 10
+          target: !KeyOf binding-mfa-default
+          policy: !KeyOf policy-is-admin
+        attrs:
+          negate: true
+          enabled: true
+      - model: authentik_flows.flowstagebinding
+        id: binding-mfa-admin
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-mfa-admin
+        attrs:
+          order: 31
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-mfa-admin
+          policy: !KeyOf policy-is-admin
+        attrs:
+          negate: false
+          enabled: true
+  app-cloudflare.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # IdP de Cloudflare Access + synchro SCIM des utilisateurs vers Access. Client ID, client secret et
+    # URL + jeton SCIM ne sont pas ici : ils restent en base (à recopier depuis Cloudflare en cas de réinstallation).
+    version: 1
+    metadata:
+      name: harkesh - App Cloudflare Access
+    entries:
+      - model: authentik_core.group
+        id: group
+        identifiers:
+          name: OK-Cloudflare
+      - model: authentik_core.group
+        id: group-admin
+        identifiers:
+          name: cf-admin
+      - model: authentik_providers_oauth2.oauth2provider
+        id: provider
+        identifiers:
+          name: Provider for cloudflare
+        attrs:
+          client_type: confidential
+          authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-explicit-consent]]
+          invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+          redirect_uris:
+            - matching_mode: strict
+              url: https://axtazer.cloudflareaccess.com/cdn-cgi/access/callback
+              redirect_uri_type: authorization
+          sub_mode: hashed_user_id
+          issuer_mode: per_provider
+          signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+          property_mappings:
+            - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+            - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+            - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
+          access_token_validity: minutes=5
+          refresh_token_validity: days=30
+      - model: authentik_providers_scim.scimprovider
+        id: scim
+        identifiers:
+          name: CloudflareIdentity
+        attrs:
+          exclude_users_service_account: true
+          dry_run: false
+          property_mappings:
+            - !Find [authentik_providers_scim.scimmapping, [managed, goauthentik.io/providers/scim/user]]
+          property_mappings_group:
+            - !Find [authentik_providers_scim.scimmapping, [managed, goauthentik.io/providers/scim/group]]
+          # Les utilisateurs synchronisés sont déjà limités à ceux qui ont accès à l'app (OK-Cloudflare) ;
+          # sans filtre, TOUS les groupes (jellyfin, pelican…) partiraient vers Cloudflare
+          group_filters:
+            - !KeyOf group
+            - !KeyOf group-admin
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: cloudflare
+        attrs:
+          name: cloudflare
+          provider: !KeyOf provider
+          backchannel_providers:
+            - !KeyOf scim
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf app
+          group: !KeyOf group
+        attrs:
+          enabled: true
+          negate: false
+  app-grafana.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Le client secret n'est pas ici : il reste en base (et dans 1Password). cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - App Grafana
+    entries:
+      - model: authentik_core.group
+        id: group
+        identifiers:
+          name: cf-admin
+      - model: authentik_providers_oauth2.oauth2provider
+        id: provider
+        identifiers:
+          name: Provider for grafana
+        attrs:
+          client_type: confidential
+          client_id: grafana
+          authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+          invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+          redirect_uris:
+          - matching_mode: strict
+            url: https://grafana.mydomain.fr/login/generic_oauth
+            redirect_uri_type: authorization
+          - matching_mode: strict
+            url: https://grafana.mydomain.fr/login
+            redirect_uri_type: logout
+          sub_mode: hashed_user_id
+          issuer_mode: per_provider
+          include_claims_in_id_token: true
+          signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+          property_mappings:
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
+          grant_types:
+          - authorization_code
+          - refresh_token
+          access_code_validity: minutes=1
+          access_token_validity: minutes=5
+          refresh_token_validity: days=30
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: grafana
+        attrs:
+          name: Grafana
+          provider: !KeyOf provider
+          meta_launch_url: "https://grafana.mydomain.fr"
+          meta_icon: https://grafana.com/media/docs/grafana-cloud/infrastructure/grafanalogo.svg
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf app
+          group: !KeyOf group
+        attrs:
+          enabled: true
+          negate: false
+  app-argocd.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Le client secret n'est pas ici : il reste en base (et dans 1Password). cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - App ArgoCD
+    entries:
+      - model: authentik_core.group
+        id: group
+        identifiers:
+          name: cf-admin
+      - model: authentik_providers_oauth2.oauth2provider
+        id: provider
+        identifiers:
+          name: Provider for argocd
+        attrs:
+          client_type: confidential
+          client_id: argocd
+          authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+          invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+          redirect_uris:
+          - matching_mode: strict
+            url: https://argocd.mydomain.fr/auth/callback
+            redirect_uri_type: authorization
+          - matching_mode: strict
+            url: https://argocd.mydomain.fr/applications
+            redirect_uri_type: logout
+          sub_mode: hashed_user_id
+          issuer_mode: per_provider
+          include_claims_in_id_token: true
+          signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+          property_mappings:
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
+          grant_types:
+          - authorization_code
+          - refresh_token
+          access_code_validity: minutes=1
+          access_token_validity: minutes=5
+          refresh_token_validity: days=30
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: argocd
+        attrs:
+          name: ArgoCD
+          provider: !KeyOf provider
+          meta_launch_url: "https://argocd.mydomain.fr"
+          meta_icon: https://argo-cd.readthedocs.io/en/stable/assets/logo.png
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf app
+          group: !KeyOf group
+        attrs:
+          enabled: true
+          negate: false
+  app-n8n.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Tuile n8n sur le tableau de bord authentik : simple raccourci, sans provider. n8n reste derrière
+    # Cloudflare Access (politique Login = cf-admin) avec son propre login (SSO n8n payant).
+    # Tuile visible seulement par cf-admin, comme l'accès Access. cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - Tuile n8n
+    entries:
+      - model: authentik_core.group
+        id: group
+        identifiers:
+          name: cf-admin
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: n8n
+        attrs:
+          name: n8n
+          meta_launch_url: "https://n8n.mydomain.fr"
+          meta_icon: https://n8n.io/favicon.ico
+          meta_description: Automatisations (derrière Cloudflare Access, login n8n)
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf app
+          group: !KeyOf group
+        attrs:
+          enabled: true
+          negate: false
+  app-jellyseerr.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Tuile Jellyseerr sur le tableau de bord authentik : simple raccourci, sans provider. Jellyseerr se
+    # connecte avec le compte Jellyfin, donc avec les identifiants authentik (LDAP via Jellyfin) ; l'OIDC de
+    # Seerr n'est pas encore dans une version stable (veille quotidienne). Visible par le groupe jellyfin.
+    # cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - Tuile Jellyseerr
+    entries:
+      - model: authentik_core.group
+        id: group
+        identifiers:
+          name: jellyfin
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: jellyseerr
+        attrs:
+          name: Jellyseerr
+          meta_launch_url: "https://jellyseerr.mydomain2.fr"
+          meta_icon: https://jellyseerr.mydomain2.fr/favicon.ico
+          meta_description: Demander un film ou une série (connexion avec ton compte authentik)
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf app
+          group: !KeyOf group
+        attrs:
+          enabled: true
+          negate: false
+  app-radarr.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Le client secret n'est pas ici : il reste en base (et dans 1Password). cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - App Radarr
+    entries:
+      - model: authentik_core.group
+        id: group
+        identifiers:
+          name: cf-admin
+      - model: authentik_providers_oauth2.oauth2provider
+        id: provider
+        identifiers:
+          name: Provider for radarr
+        attrs:
+          client_type: confidential
+          client_id: radarr
+          authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+          invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+          redirect_uris:
+          - matching_mode: strict
+            url: https://radarr.mydomain2.fr/signin-oidc
+            redirect_uri_type: authorization
+          - matching_mode: strict
+            url: https://radarr.mydomain2.fr/signout-callback-oidc
+            redirect_uri_type: logout
+          sub_mode: user_email
+          issuer_mode: per_provider
+          include_claims_in_id_token: true
+          signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+          property_mappings:
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
+          grant_types:
+          - authorization_code
+          - refresh_token
+          access_code_validity: minutes=1
+          access_token_validity: minutes=5
+          refresh_token_validity: days=30
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: radarr
+        attrs:
+          name: Radarr
+          provider: !KeyOf provider
+          meta_launch_url: "https://radarr.mydomain2.fr"
+          meta_icon: https://radarr.video/img/logo.png
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf app
+          group: !KeyOf group
+        attrs:
+          enabled: true
+          negate: false
+  app-pelican.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Le client secret n'est pas ici : il reste en base (et dans 1Password). cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - App pelican
+    entries:
+      - model: authentik_core.group
+        id: group
+        identifiers:
+          name: cf-admin
+      - model: authentik_core.group
+        id: group-joueurs
+        identifiers:
+          name: pelican
+      # Compte de service du plugin Pelican « authentik-sync ». Jeton d'API créé dans l'admin (Annuaire > Jetons),
+      # copié dans 1Password k8s-home/pelican-oidc (champ authentik-token). Le jeton vit dans un Panel PHP public : droits au
+      # plus juste. Il ne peut NI créer, NI modifier, NI réinitialiser un compte (pas de add_user, change_user,
+      # reset_user_password : avec add_user, un compte pouvait être créé dans n'importe quel groupe, cf-admin
+      # compris). Pour un nouveau joueur il crée une INVITATION à usage unique sur le flow
+      # harkesh-invitation-pelican ci-dessous (données imposées : nom, e-mail, pelican_email ; groupe pelican
+      # posé par le flow), et l'envoie par mail. Membres : seulement le groupe pelican (droits d'objet).
+      # Toute action de ce compte sur autre chose qu'un simple joueur déclenche une alerte (fin de fichier).
+      - model: authentik_core.user
+        id: sync-user
+        identifiers:
+          username: pelican-sync
+        attrs:
+          name: Synchro Pelican
+          type: service_account
+          path: services
+          permissions:
+            - authentik_core.view_user
+            - authentik_core.view_group
+            - authentik_flows.view_flow
+            - authentik_stages_invitation.add_invitation
+            - authentik_stages_invitation.view_invitation
+      # Droits d'objet : pelican-sync ne peut ajouter/retirer des membres QUE dans le groupe pelican
+      # (le groupe existe déjà : droit sur l'objet, pas global).
+      - model: authentik_core.group
+        identifiers:
+          name: pelican
+        permissions:
+          - permission: authentik_core.add_user_to_group
+            user: !KeyOf sync-user
+          - permission: authentik_core.remove_user_from_group
+            user: !KeyOf sync-user
+      # Pelican relie un compte authentik à un compte Panel par e-mail, et seulement si
+      # email_verified=true. On n'envoie donc pas l'e-mail du profil (modifiable par l'utilisateur,
+      # prise de compte possible) mais l'attribut pelican_email, posé par un admin (non modifiable
+      # par l'utilisateur). Sans cet attribut : email_verified=false, Pelican refuse la liaison.
+      - model: authentik_providers_oauth2.scopemapping
+        id: mapping-email
+        identifiers:
+          name: harkesh - pelican email
+        attrs:
+          scope_name: email
+          description: E-mail du compte Pelican (attribut pelican_email)
+          expression: |
+            pelican_email = request.user.attributes.get("pelican_email")
+            return {
+                "email": pelican_email or request.user.email,
+                "email_verified": bool(pelican_email),
+            }
+      - model: authentik_providers_oauth2.oauth2provider
+        id: provider
+        identifiers:
+          name: Provider for pelican
+        attrs:
+          client_type: confidential
+          client_id: pelican
+          authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+          invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+          redirect_uris:
+          - matching_mode: strict
+            url: https://panel.mydomain2.fr/auth/oauth/callback/authentik
+            redirect_uri_type: authorization
+          sub_mode: hashed_user_id
+          issuer_mode: per_provider
+          include_claims_in_id_token: true
+          signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+          property_mappings:
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+          - !KeyOf mapping-email
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
+          grant_types:
+          - authorization_code
+          - refresh_token
+          access_code_validity: minutes=1
+          access_token_validity: hours=1
+          refresh_token_validity: days=30
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: pelican
+        attrs:
+          name: pelican
+          provider: !KeyOf provider
+          meta_launch_url: "https://panel.mydomain2.fr"
+          meta_icon: https://pelican.dev/img/site/logo.png
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf app
+          group: !KeyOf group
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf app
+          group: !KeyOf group-joueurs
+        attrs:
+          enabled: true
+          negate: false
+      # Flow d'inscription par invitation (comptes créés par le plugin Pelican). Sans invitation valide : refus.
+      # L'invitation impose username, name, email, attributes.pelican_email, attributes.apps.pelican (fixed_data,
+      # fusionné dans le contexte) ; le formulaire ne demande QUE le mot de passe, il ne peut donc rien écraser.
+      # Une étape « refus » contrôle en plus les données de l'invitation (clés autorisées, e-mail cohérent, pas
+      # de doublon) au cas où le jeton serait utilisé directement. Le groupe pelican est posé par user_write.
+      # Pas lié à la marque (aucun lien « s'inscrire » sur la page de connexion).
+      - model: authentik_flows.flow
+        id: flow-invitation
+        identifiers:
+          slug: harkesh-invitation-pelican
+        attrs:
+          name: Invitation Pelican
+          title: Crée ton compte
+          designation: enrollment
+          authentication: require_unauthenticated
+          denied_action: message
+      - model: authentik_stages_invitation.invitationstage
+        id: stage-invitation
+        identifiers:
+          name: harkesh-invitation-pelican-invitation
+        attrs:
+          continue_flow_without_invitation: false
+      - model: authentik_stages_prompt.prompt
+        id: field-password
+        identifiers:
+          name: harkesh-invitation-pelican-password
+        attrs:
+          field_key: password
+          label: Mot de passe
+          type: password
+          required: true
+          placeholder: Mot de passe
+          sub_text: 16 caractères minimum, dont 2 caractères spéciaux, 1 majuscule, 1 minuscule et 1 chiffre.
+          order: 0
+      - model: authentik_stages_prompt.prompt
+        id: field-password-repeat
+        identifiers:
+          name: harkesh-invitation-pelican-password-repeat
+        attrs:
+          field_key: password_repeat
+          label: Mot de passe (confirmation)
+          type: password
+          required: true
+          placeholder: Mot de passe (confirmation)
+          order: 1
+      - model: authentik_stages_prompt.promptstage
+        id: stage-prompt
+        identifiers:
+          name: harkesh-invitation-pelican-prompt
+        attrs:
+          fields:
+            - !KeyOf field-password
+            - !KeyOf field-password-repeat
+          validation_policies:
+            - !Find [authentik_policies_password.passwordpolicy, [name, default-password-change-password-policy]]
+      # Passe (→ refus) si les données de l'invitation sortent du cadre. En cas d'erreur : refus aussi.
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-invitation-check
+        identifiers:
+          name: harkesh-invitation-pelican-controle
+        attrs:
+          expression: |
+            from authentik.core.models import User
+            try:
+                data = request.context.get("prompt_data") or {}
+                allowed = {
+                    "username", "name", "email", "password", "password_repeat", "component", "token",
+                    "attributes.pelican_email", "attributes.apps.pelican",
+                }
+                if set(data.keys()) - allowed:
+                    return True
+                email = str(data.get("email", "")).lower()
+                if not email or str(data.get("attributes.pelican_email", "")).lower() != email:
+                    return True
+                if not data.get("username"):
+                    return True
+                if User.objects.filter(attributes__pelican_email__iexact=email).exists():
+                    return True
+                # E-mail déjà porté par un compte, ou domaine réservé : Cloudflare Access (SSO App) et
+                # d'autres applis se fient à l'e-mail, une invitation ne doit jamais en usurper un.
+                if User.objects.filter(email__iexact=email).exists():
+                    return True
+                domain = email.rsplit("@", 1)[-1]
+                if any(domain == d or domain.endswith("." + d) for d in ("mydomain.fr", "mydomain2.fr")):
+                    return True
+                # Invitation créée par pelican-sync ou par un membre de cf-admin seulement
+                invite = request.context.get("invitation")
+                creator = getattr(invite, "created_by", None)
+                if creator is None:
+                    return True
+                if creator.username != "pelican-sync" and not creator.ak_groups.filter(name="cf-admin").exists():
+                    return True
+                return False
+            except Exception:
+                return True
+      - model: authentik_stages_deny.denystage
+        id: stage-deny
+        identifiers:
+          name: harkesh-invitation-pelican-refus
+        attrs:
+          deny_message: Invitation invalide, demande-en une nouvelle.
+      - model: authentik_stages_user_write.userwritestage
+        id: stage-write
+        identifiers:
+          name: harkesh-invitation-pelican-write
+        attrs:
+          user_creation_mode: always_create
+          user_type: internal
+          create_users_as_inactive: false
+          create_users_group: !KeyOf group-joueurs
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !KeyOf stage-invitation
+        attrs:
+          order: 10
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !KeyOf stage-prompt
+        attrs:
+          order: 20
+      - model: authentik_flows.flowstagebinding
+        id: binding-deny
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !KeyOf stage-deny
+        attrs:
+          order: 25
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+      # failure_result: true → si le moteur de politiques plante, le refus s'applique (au lieu d'être sauté)
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-deny
+          policy: !KeyOf policy-invitation-check
+        attrs:
+          enabled: true
+          negate: false
+          failure_result: true
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !KeyOf stage-write
+        attrs:
+          order: 30
+      # A2F (configuration obligatoire) et connexion : étapes du flow « première connexion »
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !Find [authentik_stages_authenticator_validate.authenticatorvalidatestage, [name, harkesh-premiere-connexion-mfa]]
+        attrs:
+          order: 40
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !Find [authentik_stages_user_login.userloginstage, [name, harkesh-premiere-connexion-login]]
+        attrs:
+          order: 100
+      # Alerte : pelican-sync agit sur autre chose qu'un simple joueur (compte dans un autre groupe que
+      # pelican, autre groupe, invitation hors flow Pelican). En cas de doute (erreur), on alerte.
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-alert-sync
+        identifiers:
+          name: harkesh-alerte-pelican-sync
+        attrs:
+          expression: |
+            from authentik.core.models import User
+
+            event = request.context.get("event")
+            if not event or (event.user or {}).get("username") != "pelican-sync":
+                return False
+            if event.action in ("login", "authorize_application", "model_viewed"):
+                return False
+
+            def only_pelican(user):
+                return set(user.ak_groups.values_list("name", flat=True)) <= {"pelican"}
+
+            try:
+                ctx = event.context or {}
+                model = ctx.get("model") or {}
+                name = model.get("model_name")
+                if name == "user":
+                    target = User.objects.filter(pk=model.get("pk")).first()
+                    return target is None or not only_pelican(target)
+                if name == "group":
+                    return model.get("name") != "pelican"
+                if name == "invitation":
+                    # Invitation créée/modifiée : seulement sur le flow d'inscription Pelican
+                    from authentik.stages.invitation.models import Invitation
+                    inv = Invitation.objects.filter(pk=model.get("pk")).first()
+                    return inv is not None and (inv.flow is None or inv.flow.slug != "harkesh-invitation-pelican")
+                return True
+            except Exception:
+                return True
+      - model: authentik_events.notificationrule
+        id: rule-alert-sync
+        identifiers:
+          name: harkesh-alerte-pelican-sync
+        attrs:
+          severity: alert
+          destination_group: !KeyOf group
+          transports:
+            - !Find [authentik_events.notificationtransport, [name, default-local-transport]]
+            - !Find [authentik_events.notificationtransport, [name, default-email-transport]]
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf rule-alert-sync
+          policy: !KeyOf policy-alert-sync
+        attrs:
+          enabled: true
+          negate: false
+      # Alerte : mail envoyé par authentik à une adresse inconnue (ni un compte existant, ni une invitation
+      # Pelican en cours). L'événement email_sent est créé par la tâche d'envoi, sans auteur : d'où une règle
+      # à part, sans condition sur pelican-sync. Limite : les destinataires en cc/bcc n'apparaissent pas
+      # dans l'événement (to_email seulement).
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-alert-mail
+        identifiers:
+          name: harkesh-alerte-mail-inconnu
+        attrs:
+          expression: |
+            from authentik.core.models import User
+            from authentik.stages.invitation.models import Invitation
+
+            event = request.context.get("event")
+            if not event or event.action != "email_sent":
+                return False
+            try:
+                to = (event.context or {}).get("to_email") or []
+                if isinstance(to, str):
+                    to = [to]
+                emails = {str(t).split("<")[-1].strip(" >").lower() for t in to}
+                if not emails:
+                    return True
+                invited = {
+                    str((i.fixed_data or {}).get("email", "")).lower()
+                    for i in Invitation.objects.filter(flow__slug="harkesh-invitation-pelican")
+                }
+                for e in emails:
+                    if e in invited:
+                        continue
+                    if User.objects.filter(email__iexact=e).exists():
+                        continue
+                    return True
+                return False
+            except Exception:
+                return True
+      - model: authentik_events.notificationrule
+        id: rule-alert-mail
+        identifiers:
+          name: harkesh-alerte-mail-inconnu
+        attrs:
+          severity: alert
+          destination_group: !KeyOf group
+          transports:
+            - !Find [authentik_events.notificationtransport, [name, default-local-transport]]
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf rule-alert-mail
+          policy: !KeyOf policy-alert-mail
+        attrs:
+          enabled: true
+          negate: false
+  groups.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Groupes d'accès : un groupe = un accès. Les comptes sont créés en base (pas dans git).
+    # cf-admin et OK-Cloudflare sont dans app-cloudflare.yaml. cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - Groupes d'accès
+    entries:
+      - model: authentik_core.group
+        identifiers:
+          name: jellyfin
+        attrs:
+          attributes:
+            notes: Jellyfin + Jellyseerr (Jellyseerr se connecte avec le compte Jellyfin)
+      - model: authentik_core.group
+        identifiers:
+          name: pelican
+        attrs:
+          attributes:
+            notes: Panel Pelican (joueurs)
+      - model: authentik_core.group
+        identifiers:
+          name: nextcloud-famille
+        attrs:
+          attributes:
+            notes: Nextcloud, groupe Famille
+      - model: authentik_core.group
+        identifiers:
+          name: nextcloud-bts-sio
+        attrs:
+          attributes:
+            notes: Nextcloud, groupe BTS SIO
+  first-login.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Flow « première connexion » / « mot de passe oublié » (flow de récupération de la marque).
+    # - Avec un lien personnel (Admin > utilisateur > « Créer un lien de récupération », ou API
+    #   POST /core/users/<pk>/recovery/ avec token_duration) : l'utilisateur est déjà désigné, on passe
+    #   directement au formulaire.
+    # - Sans lien (« Mot de passe oublié ? » sur la page de connexion) : identifiant ou e-mail, puis lien par
+    #   mail (2 h). Réponse identique que le compte existe ou non (pretend_user_exists).
+    # Puis A2F (existante exigée, sinon configurée) AVANT tout formulaire, puis :
+    # - première connexion (lien personnel) : nom, e-mail, mot de passe ;
+    # - mot de passe oublié (libre-service) : nouveau mot de passe SEULEMENT.
+    # Écriture du compte, connexion.
+    # cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - Flow première connexion
+    entries:
+      - model: authentik_flows.flow
+        id: flow
+        identifiers:
+          slug: harkesh-premiere-connexion
+        attrs:
+          name: Première connexion / mot de passe oublié
+          title: Ton compte mydomain2.fr
+          designation: recovery
+          authentication: require_unauthenticated
+          denied_action: message
+      # Ancienne politique « lien seulement » : retirée (son binding part avec elle, en cascade)
+      - model: authentik_policies_expression.expressionpolicy
+        state: absent
+        identifiers:
+          name: harkesh-premiere-connexion-lien-seulement
+      # Mode libre-service : étapes identification + mail seulement si aucun utilisateur n'est désigné au
+      # moment du plan (lien personnel = pending_user déjà là). Après l'identification (réévaluation de
+      # l'étape mail), pending_user_identifier est posé : toujours vrai.
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-self-service
+        identifiers:
+          name: harkesh-mot-de-passe-oublie-sans-lien
+        attrs:
+          expression: |
+            ctx = request.context
+            return "pending_user" not in ctx or "pending_user_identifier" in ctx
+      # Exécution en mode libre-service (identification passée) : sert à choisir le formulaire
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-self-service-run
+        identifiers:
+          name: harkesh-mot-de-passe-oublie-en-cours
+        attrs:
+          expression: |
+            return "pending_user_identifier" in request.context
+      # Comptes exclus du libre-service (désactivés, ou attribut harkesh_no_mail) : réévaluée à chaque étape
+      # après l'identification ; pour eux, mail et étapes suivantes sautés (aucun mail, retour à la connexion).
+      # Les liens personnels (pas de pending_user_identifier) ne sont jamais concernés.
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-not-excluded
+        identifiers:
+          name: harkesh-mot-de-passe-oublie-compte-autorise
+        attrs:
+          expression: |
+            if "pending_user_identifier" not in request.context:
+                return True
+            user = request.context.get("pending_user")
+            if user is None or not user.pk:
+                return True
+            return user.is_active and not user.attributes.get("harkesh_no_mail", False)
+      - model: authentik_stages_identification.identificationstage
+        id: stage-identification
+        identifiers:
+          name: harkesh-mot-de-passe-oublie-identification
+        attrs:
+          user_fields: [username, email]
+          case_insensitive_matching: true
+          pretend_user_exists: true
+          show_matched_user: false
+          password_stage: null
+          enrollment_flow: null
+          recovery_flow: null
+      - model: authentik_flows.flowstagebinding
+        id: binding-identification
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-identification
+        attrs:
+          order: 1
+          evaluate_on_plan: true
+          re_evaluate_policies: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-identification
+          policy: !KeyOf policy-self-service
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: binding-mail
+        identifiers:
+          target: !KeyOf flow
+          stage: !Find [authentik_stages_email.emailstage, [name, harkesh-reinitialisation-mail]]
+        attrs:
+          order: 2
+          evaluate_on_plan: true
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-mail
+          policy: !KeyOf policy-self-service
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf binding-mail
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      # Filet de sécurité : refuse toute donnée de formulaire qui toucherait l'e-mail ou l'identifiant.
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-no-email
+        identifiers:
+          name: harkesh-formulaire-sans-email
+        attrs:
+          expression: |
+            data = request.context.get("prompt_data", {})
+            if any(k in data for k in ("email", "username", "attributes")):
+                ak_message("Modification non autorisée.")
+                return False
+            return True
+      - model: authentik_stages_prompt.prompt
+        id: field-name
+        identifiers:
+          name: harkesh-premiere-connexion-name
+        attrs:
+          field_key: name
+          label: Nom affiché
+          type: text
+          required: true
+          placeholder: Ton nom ou pseudo
+          initial_value: return user.name
+          initial_value_expression: true
+          order: 0
+      - model: authentik_stages_prompt.prompt
+        id: field-email
+        identifiers:
+          name: harkesh-premiere-connexion-email
+        attrs:
+          field_key: email
+          label: E-mail
+          type: email
+          required: true
+          placeholder: adresse@exemple.fr
+          initial_value: return user.email
+          initial_value_expression: true
+          sub_text: Sert à récupérer ton compte si tu perds ton mot de passe.
+          order: 1
+      - model: authentik_stages_prompt.prompt
+        id: field-password
+        identifiers:
+          name: harkesh-premiere-connexion-password
+        attrs:
+          field_key: password
+          label: Mot de passe
+          type: password
+          required: true
+          placeholder: Mot de passe
+          sub_text: 16 caractères minimum, dont 2 caractères spéciaux, 1 majuscule, 1 minuscule et 1 chiffre.
+          order: 2
+      - model: authentik_stages_prompt.prompt
+        id: field-password-repeat
+        identifiers:
+          name: harkesh-premiere-connexion-password-repeat
+        attrs:
+          field_key: password_repeat
+          label: Mot de passe (confirmation)
+          type: password
+          required: true
+          placeholder: Mot de passe (confirmation)
+          order: 3
+      - model: authentik_stages_prompt.promptstage
+        id: stage-prompt
+        identifiers:
+          name: harkesh-premiere-connexion-prompt
+        attrs:
+          # Pas de champ e-mail : l'e-mail est posé par l'admin (ou l'invitation) et ne doit jamais être choisi
+          # par l'utilisateur (Cloudflare Access, Radarr et Pelican se fient à l'e-mail).
+          fields:
+            - !KeyOf field-name
+            - !KeyOf field-password
+            - !KeyOf field-password-repeat
+          validation_policies:
+            - !Find [authentik_policies_password.passwordpolicy, [name, default-password-change-password-policy]]
+            - !KeyOf policy-no-email
+      - model: authentik_stages_user_write.userwritestage
+        id: stage-write
+        identifiers:
+          name: harkesh-premiere-connexion-write
+        attrs:
+          user_creation_mode: never_create
+      - model: authentik_stages_authenticator_validate.authenticatorvalidatestage
+        id: stage-mfa
+        identifiers:
+          name: harkesh-premiere-connexion-mfa
+        attrs:
+          not_configured_action: configure
+          device_classes: [static, totp, webauthn]
+          configuration_stages:
+            - !Find [authentik_stages_authenticator_totp.authenticatortotpstage, [name, default-authenticator-totp-setup]]
+            - !Find [authentik_stages_authenticator_webauthn.authenticatorwebauthnstage, [name, default-authenticator-webauthn-setup]]
+          last_auth_threshold: seconds=0
+          webauthn_user_verification: preferred
+      - model: authentik_stages_user_login.userloginstage
+        id: stage-login
+        identifiers:
+          name: harkesh-premiere-connexion-login
+      - model: authentik_flows.flowstagebinding
+        id: binding-prompt
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-prompt
+        attrs:
+          order: 10
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-prompt
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      # Formulaire complet (nom, e-mail) seulement en première connexion (lien personnel)
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf binding-prompt
+          policy: !KeyOf policy-self-service-run
+        attrs:
+          enabled: true
+          negate: true
+      # Adresse e-mail demandée UNIQUEMENT si le compte n'en a pas (liens personnels : activation ou
+      # réinitialisation faite par l'admin), après l'A2F (ordre 5/6) et avant l'écriture (20). Jamais en
+      # libre-service, jamais pour remplacer une adresse existante ; mêmes refus que les invitations
+      # (adresse déjà portée par un compte, domaines réservés). cf. _docs/apps/authentik.md
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-no-address
+        identifiers:
+          name: harkesh-compte-sans-email
+        attrs:
+          expression: |
+            if "pending_user_identifier" in request.context:
+                return False
+            user = request.context.get("pending_user")
+            return user is not None and bool(user.pk) and not (user.email or "").strip()
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-address-ok
+        identifiers:
+          name: harkesh-ajout-email-valide
+        attrs:
+          expression: |
+            from authentik.core.models import User
+            try:
+                # Politique de validation d'une étape prompt : le compte du lien est request.user (le moteur
+                # de validation ne reçoit pas le contexte du plan, donc pas de « pending_user »)
+                user = request.user
+                if user is None or not user.pk or user.username == "AnonymousUser" or not user.is_active or (user.email or "").strip():
+                    ak_message("Modification non autorisée.")
+                    return False
+                data = request.context.get("prompt_data") or {}
+                if set(data.keys()) - {"email", "name", "password", "password_repeat", "component", "token"}:
+                    ak_message("Modification non autorisée.")
+                    return False
+                email = str(data.get("email", "")).strip().lower()
+                if "@" not in email or len(email) > 254:
+                    ak_message("Adresse e-mail invalide.")
+                    return False
+                domain = email.rsplit("@", 1)[-1]
+                if any(domain == d or domain.endswith("." + d) for d in ("mydomain.fr", "mydomain2.fr")):
+                    ak_message("Cette adresse ne peut pas être utilisée.")
+                    return False
+                others = User.objects.exclude(pk=user.pk)
+                if others.filter(email__iexact=email).exists() or others.filter(attributes__pelican_email__iexact=email).exists():
+                    ak_message("Cette adresse ne peut pas être utilisée.")
+                    return False
+                return True
+            except Exception:
+                ak_message("Modification non autorisée.")
+                return False
+      - model: authentik_stages_prompt.prompt
+        id: field-email-add
+        identifiers:
+          name: harkesh-ajout-email
+        attrs:
+          field_key: email
+          label: E-mail
+          type: email
+          required: true
+          placeholder: adresse@exemple.fr
+          sub_text: Ton compte n'a pas encore d'adresse. Elle sert à récupérer ton compte si tu perds ton mot de passe.
+          order: 0
+      - model: authentik_stages_prompt.promptstage
+        id: stage-prompt-email
+        identifiers:
+          name: harkesh-ajout-email-prompt
+        attrs:
+          fields:
+            - !KeyOf field-email-add
+          validation_policies:
+            - !KeyOf policy-address-ok
+      - model: authentik_flows.flowstagebinding
+        id: binding-prompt-email
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-prompt-email
+        attrs:
+          order: 12
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-prompt-email
+          policy: !KeyOf policy-no-address
+        attrs:
+          enabled: true
+          negate: false
+      # Mot de passe oublié : uniquement le nouveau mot de passe
+      - model: authentik_stages_prompt.promptstage
+        id: stage-prompt-reset
+        identifiers:
+          name: harkesh-mot-de-passe-oublie-prompt
+        attrs:
+          fields:
+            - !KeyOf field-password
+            - !KeyOf field-password-repeat
+          validation_policies:
+            - !Find [authentik_policies_password.passwordpolicy, [name, default-password-change-password-policy]]
+            - !KeyOf policy-no-email
+      - model: authentik_flows.flowstagebinding
+        id: binding-prompt-reset
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-prompt-reset
+        attrs:
+          order: 11
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-prompt-reset
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf binding-prompt-reset
+          policy: !KeyOf policy-self-service-run
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: binding-write
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-write
+        attrs:
+          order: 20
+          re_evaluate_policies: true
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-write
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      # A2F AVANT les formulaires et l'écriture (user_write) : un lien fuité ne permet pas de fixer le mot
+      # de passe (qui ouvre le LDAP sans A2F) d'un compte qui a déjà son A2F. Compte neuf : configuration.
+      # Identifiants sans « order » pour déplacer les liaisons existantes au lieu d'en créer de nouvelles.
+      - model: authentik_flows.flowstagebinding
+        id: binding-mfa
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-mfa
+        attrs:
+          order: 5
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      # Comptes admin : clé d'accès ou code de secours seulement, comme à la connexion (security.yaml) ;
+      # sinon « mot de passe oublié » + TOTP donnerait une session admin sans clé.
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 10
+          target: !KeyOf binding-mfa
+          policy: !Find [authentik_policies_expression.expressionpolicy, [name, harkesh-compte-admin]]
+        attrs:
+          negate: true
+          enabled: true
+      - model: authentik_flows.flowstagebinding
+        id: binding-mfa-admin
+        identifiers:
+          target: !KeyOf flow
+          stage: !Find [authentik_stages_authenticator_validate.authenticatorvalidatestage, [name, harkesh-mfa-admin]]
+        attrs:
+          order: 6
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-mfa-admin
+          policy: !Find [authentik_policies_expression.expressionpolicy, [name, harkesh-compte-admin]]
+        attrs:
+          negate: false
+          enabled: true
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-mfa
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: binding-login
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-login
+        attrs:
+          order: 100
+          re_evaluate_policies: true
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-login
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      # ── Flow « Mot de passe oublié » (harkesh-mot-de-passe-oublie) ───────────────────────────────
+      # Flow de récupération de la marque (lien « Mot de passe oublié ? » de la page de connexion, et liens
+      # générés depuis l'admin) : identifiant ou e-mail → lien par mail (2 h) → A2F → nouveau mot de passe
+      # SEULEMENT → écriture → connexion. Mêmes étapes et politiques que le libre-service du flow première
+      # connexion, qui reste en place pour les liens personnels déjà envoyés.
+      # Compte sans A2F : il doit en configurer une (TOTP ou clé) avant le nouveau mot de passe, comme à la
+      # connexion (ces comptes n'en ont pas ; la boîte mail ne leur donne rien de plus qu'un login).
+      - model: authentik_flows.flow
+        id: flow-reset
+        identifiers:
+          slug: harkesh-mot-de-passe-oublie
+        attrs:
+          name: Mot de passe oublié
+          title: Mot de passe oublié
+          designation: recovery
+          authentication: require_unauthenticated
+          denied_action: message
+      - model: authentik_flows.flowstagebinding
+        id: reset-identification
+        identifiers:
+          target: !KeyOf flow-reset
+          stage: !KeyOf stage-identification
+        attrs:
+          order: 1
+          evaluate_on_plan: true
+          re_evaluate_policies: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf reset-identification
+          policy: !KeyOf policy-self-service
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: reset-mail
+        identifiers:
+          target: !KeyOf flow-reset
+          stage: !Find [authentik_stages_email.emailstage, [name, harkesh-reinitialisation-mail]]
+        attrs:
+          order: 2
+          evaluate_on_plan: true
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf reset-mail
+          policy: !KeyOf policy-self-service
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf reset-mail
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: reset-mfa
+        identifiers:
+          target: !KeyOf flow-reset
+          stage: !KeyOf stage-mfa
+        attrs:
+          order: 5
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf reset-mfa
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      # Comptes admin (cf-admin) : clé d'accès ou code de secours seulement, pas de TOTP (sinon « mot de passe
+      # oublié » + TOTP donnerait une session admin sans clé). Mêmes politique et étape que security.yaml
+      # (PR clé admin) : déclarées ici aussi, le blueprint appliqué en second ne fait que les mettre à jour.
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-is-admin
+        identifiers:
+          name: harkesh-compte-admin
+        attrs:
+          expression: |
+            plan = request.context.get("flow_plan")
+            if plan and plan.context.get("auth_method") == "auth_webauthn_pwl":
+                return False
+            user = request.context.get("pending_user")
+            return bool(user and user.pk and user.ak_groups.filter(name="cf-admin").exists())
+      - model: authentik_stages_authenticator_validate.authenticatorvalidatestage
+        id: stage-mfa-admin
+        identifiers:
+          name: harkesh-mfa-admin
+        attrs:
+          not_configured_action: deny
+          device_classes: [webauthn, static]
+          last_auth_threshold: seconds=0
+          webauthn_user_verification: required
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 10
+          target: !KeyOf reset-mfa
+          policy: !KeyOf policy-is-admin
+        attrs:
+          enabled: true
+          negate: true
+      - model: authentik_flows.flowstagebinding
+        id: reset-mfa-admin
+        identifiers:
+          target: !KeyOf flow-reset
+          stage: !KeyOf stage-mfa-admin
+        attrs:
+          order: 6
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf reset-mfa-admin
+          policy: !KeyOf policy-is-admin
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf reset-mfa-admin
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: reset-prompt
+        identifiers:
+          target: !KeyOf flow-reset
+          stage: !KeyOf stage-prompt-reset
+        attrs:
+          order: 10
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf reset-prompt
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: reset-write
+        identifiers:
+          target: !KeyOf flow-reset
+          stage: !KeyOf stage-write
+        attrs:
+          order: 20
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf reset-write
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: reset-login
+        identifiers:
+          target: !KeyOf flow-reset
+          stage: !KeyOf stage-login
+        attrs:
+          order: 100
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf reset-login
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      # Même étape dans « Mot de passe oublié » (lien généré par l'admin, flow de récupération de la marque)
+      - model: authentik_flows.flowstagebinding
+        id: binding-prompt-email-reset
+        identifiers:
+          target: !KeyOf flow-reset
+          stage: !KeyOf stage-prompt-email
+        attrs:
+          order: 12
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-prompt-email-reset
+          policy: !KeyOf policy-no-address
+        attrs:
+          enabled: true
+          negate: false
+      # ── Flows « activation programmée » (harkesh-activation-detaillee / -courte) ──────────────────────
+      # Pour les envois programmés du panel des comptes : à l'heure dite, la synchro déroule ce flow en anonyme
+      # (comme un « mot de passe oublié ») avec l'identifiant de la personne ; authentik crée le lien et envoie le
+      # mail d'activation (30 j). Aucun droit côté panel ou synchro. Mêmes étapes que « Mot de passe oublié »,
+      # plus une condition : seulement un compte jamais connecté (sinon rien n'est envoyé).
+      # Pas désignés comme flow de récupération de la marque. cf. _docs/apps/comptes.md
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-never-logged
+        identifiers:
+          name: harkesh-activation-jamais-connecte
+        attrs:
+          expression: |
+            # Au calcul du plan (avant l'identification), pas encore de compte : on laisse passer, la
+            # politique est réévaluée au moment de l'étape mail.
+            if "pending_user_identifier" not in request.context:
+                return True
+            user = request.context.get("pending_user")
+            if user is None or not user.pk:
+                return True  # compte inconnu : pretend_user_exists, aucun mail ne part de toute façon
+            return user.last_login is None
+      - model: authentik_flows.flow
+        id: flow-detaillee-act
+        identifiers:
+          slug: harkesh-activation-detaillee
+        attrs:
+          name: Activation (détaillée)
+          title: Ton compte mydomain2.fr
+          designation: recovery
+          authentication: require_unauthenticated
+          denied_action: message
+      - model: authentik_flows.flowstagebinding
+        id: act-detaillee-identification
+        identifiers:
+          target: !KeyOf flow-detaillee-act
+          stage: !KeyOf stage-identification
+        attrs:
+          order: 1
+          evaluate_on_plan: true
+          re_evaluate_policies: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-detaillee-identification
+          policy: !KeyOf policy-self-service
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: act-detaillee-mail
+        identifiers:
+          target: !KeyOf flow-detaillee-act
+          stage: !Find [authentik_stages_email.emailstage, [name, harkesh-premiere-connexion-mail]]
+        attrs:
+          order: 2
+          evaluate_on_plan: true
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-detaillee-mail
+          policy: !KeyOf policy-self-service
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf act-detaillee-mail
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 2
+          target: !KeyOf act-detaillee-mail
+          policy: !KeyOf policy-never-logged
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: act-detaillee-mfa
+        identifiers:
+          target: !KeyOf flow-detaillee-act
+          stage: !KeyOf stage-mfa
+        attrs:
+          order: 5
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-detaillee-mfa
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 10
+          target: !KeyOf act-detaillee-mfa
+          policy: !KeyOf policy-is-admin
+        attrs:
+          enabled: true
+          negate: true
+      - model: authentik_flows.flowstagebinding
+        id: act-detaillee-mfa-admin
+        identifiers:
+          target: !KeyOf flow-detaillee-act
+          stage: !KeyOf stage-mfa-admin
+        attrs:
+          order: 6
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 10
+          target: !KeyOf act-detaillee-mfa-admin
+          policy: !KeyOf policy-is-admin
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf act-detaillee-mfa-admin
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: act-detaillee-prompt
+        identifiers:
+          target: !KeyOf flow-detaillee-act
+          stage: !KeyOf stage-prompt-reset
+        attrs:
+          order: 10
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-detaillee-prompt
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: act-detaillee-write
+        identifiers:
+          target: !KeyOf flow-detaillee-act
+          stage: !KeyOf stage-write
+        attrs:
+          order: 20
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-detaillee-write
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: act-detaillee-login
+        identifiers:
+          target: !KeyOf flow-detaillee-act
+          stage: !KeyOf stage-login
+        attrs:
+          order: 100
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-detaillee-login
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flow
+        id: flow-courte-act
+        identifiers:
+          slug: harkesh-activation-courte
+        attrs:
+          name: Activation (courte)
+          title: Ton compte mydomain2.fr
+          designation: recovery
+          authentication: require_unauthenticated
+          denied_action: message
+      - model: authentik_flows.flowstagebinding
+        id: act-courte-identification
+        identifiers:
+          target: !KeyOf flow-courte-act
+          stage: !KeyOf stage-identification
+        attrs:
+          order: 1
+          evaluate_on_plan: true
+          re_evaluate_policies: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-courte-identification
+          policy: !KeyOf policy-self-service
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: act-courte-mail
+        identifiers:
+          target: !KeyOf flow-courte-act
+          stage: !Find [authentik_stages_email.emailstage, [name, harkesh-premiere-connexion-courte-mail]]
+        attrs:
+          order: 2
+          evaluate_on_plan: true
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-courte-mail
+          policy: !KeyOf policy-self-service
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf act-courte-mail
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 2
+          target: !KeyOf act-courte-mail
+          policy: !KeyOf policy-never-logged
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: act-courte-mfa
+        identifiers:
+          target: !KeyOf flow-courte-act
+          stage: !KeyOf stage-mfa
+        attrs:
+          order: 5
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-courte-mfa
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 10
+          target: !KeyOf act-courte-mfa
+          policy: !KeyOf policy-is-admin
+        attrs:
+          enabled: true
+          negate: true
+      - model: authentik_flows.flowstagebinding
+        id: act-courte-mfa-admin
+        identifiers:
+          target: !KeyOf flow-courte-act
+          stage: !KeyOf stage-mfa-admin
+        attrs:
+          order: 6
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 10
+          target: !KeyOf act-courte-mfa-admin
+          policy: !KeyOf policy-is-admin
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf act-courte-mfa-admin
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: act-courte-prompt
+        identifiers:
+          target: !KeyOf flow-courte-act
+          stage: !KeyOf stage-prompt-reset
+        attrs:
+          order: 10
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-courte-prompt
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: act-courte-write
+        identifiers:
+          target: !KeyOf flow-courte-act
+          stage: !KeyOf stage-write
+        attrs:
+          order: 20
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-courte-write
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        id: act-courte-login
+        identifiers:
+          target: !KeyOf flow-courte-act
+          stage: !KeyOf stage-login
+        attrs:
+          order: 100
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+          policy_engine_mode: all
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf act-courte-login
+          policy: !KeyOf policy-not-excluded
+        attrs:
+          enabled: true
+          negate: false
+      # Marque par défaut : « Mot de passe oublié » devient son flow de récupération (lien de la page de
+      # connexion et liens générés depuis l'admin). Les liens première connexion déjà envoyés pointent sur
+      # harkesh-premiere-connexion et restent valables. Le blueprint par défaut de la marque est en
+      # state: created, il ne l'écrase pas.
+      - model: authentik_brands.brand
+        identifiers:
+          domain: authentik-default
+        attrs:
+          flow_recovery: !KeyOf flow-reset
+      # Étape e-mail hors flow : sert seulement à envoyer le lien par mail (Admin > utilisateur > « Envoyer un
+      # lien de récupération », ou API POST /core/users/<pk>/recovery_email/ avec email_stage + token_duration).
+      # Modèle maison monté depuis la ConfigMap authentik-email-templates (/templates/harkesh).
+      - model: authentik_stages_email.emailstage
+        identifiers:
+          name: harkesh-premiere-connexion-mail
+        attrs:
+          use_global_settings: true
+          template: harkesh/premiere-connexion.html
+          subject: "Ton compte mydomain2.fr est prêt à être activé"
+          token_expiry: days=30
+      # Variante courte du même mail (au choix à la création d'un compte, même lien).
+      - model: authentik_stages_email.emailstage
+        identifiers:
+          name: harkesh-premiere-connexion-courte-mail
+        attrs:
+          use_global_settings: true
+          template: harkesh/premiere-connexion-courte.html
+          subject: "Ton compte mydomain2.fr est prêt à être activé"
+          token_expiry: days=30
+      # Même flow, texte « mot de passe oublié » : Admin > compte > « Envoyer un lien de récupération » avec cette
+      # étape, ou API POST /core/users/<pk>/recovery_email/ (email_stage = pk de cette étape, token_duration court,
+      # ex. hours=2). L'A2F existante est exigée avant l'écriture du nouveau mot de passe.
+      - model: authentik_stages_email.emailstage
+        identifiers:
+          name: harkesh-reinitialisation-mail
+        attrs:
+          use_global_settings: true
+          template: harkesh/reinitialisation-mot-de-passe.html
+          subject: "Ton nouveau mot de passe mydomain2.fr"
+          token_expiry: hours=2
+          # Anti-inondation (« mot de passe oublié » en libre-service) : 3 envois max par compte et par heure
+          recovery_max_attempts: 3
+          recovery_cache_timeout: hours=1
+  alertes.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Alerte (mail + notification aux cf-admin) à chaque changement de configuration fait depuis l'admin ou
+    # l'API : flows, étapes, politiques, fournisseurs, applications, groupes, jetons API, marque, outposts,
+    # règles d'alerte, réglages système, rôles, comptes (création, suppression, droits) ; plus « se connecter à la place de » et l'affichage d'un secret.
+    # Les blueprints (appliqués par le worker, hors requête) ne créent pas ces événements : pas de bruit
+    # à chaque déploiement. Les changements faits par pelican-sync ont leur propre règle (app-pelican.yaml).
+    # cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - Alertes configuration
+    entries:
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy
+        identifiers:
+          name: harkesh-alerte-configuration
+        attrs:
+          expression: |
+            event = request.context.get("event")
+            if not event:
+                return False
+            actor = (event.user or {}).get("username")
+            if actor == "pelican-sync":
+                return False
+            if event.action in ("impersonation_started", "secret_view"):
+                return True
+            if event.action not in ("model_created", "model_updated", "model_deleted"):
+                return False
+            try:
+                model = (event.context or {}).get("model") or {}
+                app = str(model.get("app", ""))
+                name = str(model.get("model_name", ""))
+                watched_apps = (
+                    "authentik_flows", "authentik_stages_", "authentik_policies", "authentik_providers_",
+                    "authentik_brands", "authentik_outposts", "authentik_events", "authentik_tenants",
+                    "authentik_rbac", "authentik_blueprints", "authentik_sources_", "authentik_crypto",
+                )
+                if app == "authentik_flows" and name == "flowtoken":
+                    # Créé à chaque « mot de passe oublié » (requête anonyme) : pas d'alerte
+                    return False
+                actor_pk = (event.user or {}).get("pk")
+                if name.endswith("device") and event.action != "model_deleted":
+                    # A2F, clé d'accès, mot de passe ajoutés par chacun sur son propre compte : pas d'alerte.
+                    # Ajoutés par quelqu'un d'autre (admin, jeton API) : alerte. Suppression : toujours signalée.
+                    from django.apps import apps
+                    dev = apps.get_model(app, name).objects.filter(pk=model.get("pk")).first()
+                    if dev is not None and actor_pk is not None and dev.user_id == actor_pk:
+                        return False
+                    return True
+                if name == "invitation" and event.action == "model_deleted" and actor in (None, "AnonymousUser"):
+                    # Invitation consommée par la personne invitée (requête anonyme)
+                    return False
+                if app.startswith(watched_apps):
+                    return True
+                if app != "authentik_core":
+                    return False
+                if name in ("application", "group", "applicationentitlement"):
+                    return True
+                if name == "token":
+                    # Jetons API et mots de passe d'application ; pas les liens de récupération ou de
+                    # vérification (panel, admin), créés en nombre
+                    from authentik.core.models import Token, TokenIntents
+                    token = Token.objects.filter(pk=model.get("pk")).first()
+                    if token is None:
+                        return not str(model.get("name", "")).endswith("-password-reset")
+                    return token.intent not in (TokenIntents.INTENT_RECOVERY, TokenIntents.INTENT_VERIFICATION)
+                if name == "user":
+                    # Comptes : création, suppression, et modification d'un compte par quelqu'un d'autre que
+                    # lui-même (admin, jeton API : groupes compris). Les connexions et les flows en libre-service
+                    # ont le compte lui-même comme auteur : pas de bruit. Le « diff » n'existe qu'avec la licence
+                    # enterprise : s'il est là, seuls les champs de droits comptent.
+                    if event.action == "model_created" and actor_pk == model.get("pk"):
+                        # Compte créé par la personne elle-même en suivant son invitation
+                        return False
+                    if event.action != "model_updated":
+                        return True
+                    ctx = event.context or {}
+                    if "diff" in ctx:
+                        return bool(set(ctx["diff"] or {}) & {"groups", "ak_groups", "type", "path", "is_active"})
+                    return actor_pk != model.get("pk")
+                return False
+            except Exception:
+                return True
+      - model: authentik_events.notificationrule
+        id: rule
+        identifiers:
+          name: harkesh-alerte-configuration
+        attrs:
+          severity: warning
+          destination_group: !Find [authentik_core.group, [name, cf-admin]]
+          transports:
+            - !Find [authentik_events.notificationtransport, [name, default-local-transport]]
+            - !Find [authentik_events.notificationtransport, [name, default-email-transport]]
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf rule
+          policy: !KeyOf policy
+        attrs:
+          enabled: true
+          negate: false
+  emails.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Mails d'alerte (notifications vers cf-admin) en français : modèle maison et objet court « [authentik] … »
+    # au lieu de « authentik Notification: … ». Le transport garde son nom (retrouvé par !Find ailleurs).
+    version: 1
+    metadata:
+      name: harkesh - E-mails
+    entries:
+      - model: authentik_events.notificationtransport
+        identifiers:
+          name: default-email-transport
+        attrs:
+          mode: email
+          email_template: harkesh/alerte.html
+          email_subject_prefix: "[authentik] "
+  app-nextcloud.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Nextcloud (user_oidc, configuré par le hook nextcloud/nextcloud.yaml). Le client secret n'est pas ici.
+    # Scope « nextcloud » : claim nextcloud_uid = nom du compte Nextcloud existant (attribut apps.nextcloud),
+    # pour relier chaque personne à son compte et à ses fichiers. cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - App Nextcloud
+    entries:
+      - model: authentik_core.group
+        id: group-famille
+        identifiers:
+          name: nextcloud-famille
+      - model: authentik_core.group
+        id: group-bts
+        identifiers:
+          name: nextcloud-bts-sio
+      - model: authentik_providers_oauth2.scopemapping
+        id: scope-nextcloud
+        identifiers:
+          name: "harkesh: Nextcloud uid"
+        attrs:
+          scope_name: nextcloud
+          description: Compte Nextcloud
+          expression: |
+            return {
+                "nextcloud_uid": request.user.attributes.get("apps", {}).get("nextcloud", request.user.username),
+            }
+      # Photo de profil (même entrée que photo.yaml, répétée ici pour ne pas dépendre de l'ordre des blueprints) :
+      # user_oidc reprend la photo à chaque connexion (--mapping-avatar=avatar + enrich_login_id_token_with_userinfo,
+      # nextcloud/nextcloud.yaml).
+      - model: authentik_providers_oauth2.scopemapping
+        id: scope-avatar
+        identifiers:
+          name: "harkesh: avatar"
+        attrs:
+          scope_name: avatar
+          description: Photo de profil
+          expression: |
+            # Photo en data URI JPEG (comptes/avatar.py d'Axtazer/harkesh-comptes), revérifiée ici. Seulement dans
+            # la réponse userinfo, jamais dans l'ID token (~44 Ko : jeton et id_token_hint de déconnexion trop gros).
+            import base64
+            http = request.http_request
+            if http is None or not http.path.endswith("/userinfo/"):
+                return {}
+            v = request.user.attributes.get("avatar")
+            p = "data:image/jpeg;base64,"
+            if not isinstance(v, str) or not v.startswith(p) or len(v) > 43715:
+                return {}
+            try:
+                b = base64.b64decode(v[len(p):], validate=True)
+            except Exception:
+                return {}
+            if len(b) > 32768 or not b.startswith(b"\xff\xd8\xff") or not b.endswith(b"\xff\xd9"):
+                return {}
+            return {"avatar": v}
+      - model: authentik_providers_oauth2.oauth2provider
+        id: provider
+        identifiers:
+          name: Provider for nextcloud
+        attrs:
+          client_type: confidential
+          client_id: nextcloud
+          authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+          invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+          redirect_uris:
+            - matching_mode: strict
+              url: https://nas.mydomain.fr/apps/user_oidc/code
+              redirect_uri_type: authorization
+            - matching_mode: strict
+              url: https://nas.mydomain.fr/
+              redirect_uri_type: logout
+          sub_mode: hashed_user_id
+          issuer_mode: per_provider
+          include_claims_in_id_token: true
+          signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+          property_mappings:
+            - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+            - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+            - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
+            - !KeyOf scope-nextcloud
+            - !KeyOf scope-avatar
+          grant_types:
+            - authorization_code
+            - refresh_token
+          access_code_validity: minutes=1
+          access_token_validity: minutes=5
+          refresh_token_validity: days=30
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: nextcloud
+        attrs:
+          name: Nextcloud
+          provider: !KeyOf provider
+          meta_launch_url: https://nas.mydomain.fr
+          meta_icon: https://nextcloud.com/c/uploads/2022/11/logo_nextcloud_blue.svg
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf app
+          group: !KeyOf group-famille
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 1
+          target: !KeyOf app
+          group: !KeyOf group-bts
+        attrs:
+          enabled: true
+          negate: false
+  app-jellyfin.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Jellyfin (et Jellyseerr, qui se connecte via Jellyfin) : annuaire LDAP servi par l'outpost authentik-ldap
+    # (authentik/ldap-outpost.yaml), lu par le plugin LDAP Authentication de Jellyfin. Fonctionne sur tous les
+    # clients (TV, mobile), avec le mot de passe authentik. Pas d'A2F possible en LDAP : flow de bind dédié
+    # (identification + mot de passe), l'outpost répondrait sinon à l'étape A2F avec le mot de passe.
+    # Accès : groupe jellyfin. Compte de service ldap-jellyfin = compte de recherche du plugin (jeton, pas de
+    # mot de passe ; créé dans l'admin et copié dans la config du plugin). cf. _docs/apps/authentik.md
+    version: 1
+    metadata:
+      name: harkesh - App jellyfin (LDAP)
+    entries:
+      - model: authentik_core.group
+        id: group
+        identifiers:
+          name: jellyfin
+      - model: authentik_core.user
+        id: bind-user
+        identifiers:
+          username: ldap-jellyfin
+        attrs:
+          name: Recherche LDAP Jellyfin
+          type: service_account
+          path: services
+      - model: authentik_stages_password.passwordstage
+        id: stage-password
+        identifiers:
+          name: harkesh-ldap-mot-de-passe
+        attrs:
+          backends:
+            - authentik.core.auth.InbuiltBackend
+            - authentik.core.auth.TokenBackend
+          failed_attempts_before_cancel: 1
+      - model: authentik_stages_identification.identificationstage
+        id: stage-identification
+        identifiers:
+          name: harkesh-ldap-identification
+        attrs:
+          user_fields: [username]
+          case_insensitive_matching: true
+      - model: authentik_stages_user_login.userloginstage
+        id: stage-login
+        identifiers:
+          name: harkesh-ldap-connexion
+      - model: authentik_flows.flow
+        id: flow
+        identifiers:
+          slug: harkesh-ldap-bind
+        attrs:
+          name: harkesh - Bind LDAP
+          title: Connexion LDAP
+          designation: authentication
+          authentication: none
+          denied_action: message
+      # Flow réservé à l'outpost LDAP. Sans cette politique, https://auth.mydomain2.fr/if/flow/harkesh-ldap-bind/
+      # s'ouvrait dans un navigateur et donnait une session authentik complète SANS A2F (Grafana, ArgoCD,
+      # Nextcloud, Pelican, Access…). L'outpost envoie X-authentik-outpost-token + X-authentik-remote-ip ;
+      # ClientIPMiddleware ne pose outpost_user que si le jeton est valide et appartient à un compte de
+      # service interne (root/middleware.py). Un navigateur ne peut pas le fournir.
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-outpost-only
+        identifiers:
+          name: harkesh-ldap-bind-outpost-seulement
+        attrs:
+          expression: |
+            from authentik.root.middleware import ClientIPMiddleware
+            return ClientIPMiddleware.get_outpost_user(request.http_request) is not None
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf flow
+          policy: !KeyOf policy-outpost-only
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-identification
+          order: 10
+      # Anti brute force du bind LDAP (page de connexion Jellyfin publique, sans A2F) : après ~5 échecs
+      # sur un même nom, refus pendant la durée de réputation. Par nom seulement (l'IP vue est celle de
+      # Jellyfin/l'outpost). Politique liée à une étape « refus » (jamais à l'étape mot de passe : une
+      # politique qui échoue SAUTE l'étape, elle ne bloque pas). Réévaluée une fois le nom connu.
+      - model: authentik_policies_reputation.reputationpolicy
+        id: policy-ldap-reputation
+        identifiers:
+          name: harkesh-ldap-reputation
+        attrs:
+          check_ip: false
+          check_username: true
+          threshold: -5
+      - model: authentik_stages_deny.denystage
+        id: stage-ldap-deny
+        identifiers:
+          name: harkesh-ldap-trop-d-echecs
+        attrs:
+          deny_message: Trop d'échecs de connexion, réessaie plus tard.
+      - model: authentik_flows.flowstagebinding
+        id: binding-ldap-deny
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-ldap-deny
+        attrs:
+          order: 15
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+      # Sans negate : la politique PASSE quand le score est sous le seuil → l'étape « refus » s'applique
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-ldap-deny
+          policy: !KeyOf policy-ldap-reputation
+        attrs:
+          enabled: true
+          negate: false
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-password
+          order: 20
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-login
+          order: 100
+      # Bind direct (mot de passe vérifié à chaque connexion), recherche en cache (rafraîchi par l'outpost).
+      # LDAPS seulement (6636), certificat auto-signé d'authentik : le plugin ne vérifie pas le certificat,
+      # le trafic ne quitte pas le nœud (Service interne, NetworkPolicy).
+      - model: authentik_providers_ldap.ldapprovider
+        id: provider
+        identifiers:
+          name: Provider for jellyfin
+        attrs:
+          authorization_flow: !KeyOf flow
+          invalidation_flow: !Find [authentik_flows.flow, [slug, default-invalidation-flow]]
+          base_dn: dc=ldap,dc=axtazer,dc=me
+          bind_mode: direct
+          search_mode: cached
+          mfa_support: false
+          certificate: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+          tls_server_name: authentik-ldap.authentik.svc.cluster.local
+        permissions:
+          # Nom complet app.codename : en validation (objet pas encore créé) authentik l'assigne en global
+          - permission: authentik_providers_ldap.search_full_directory
+            user: !KeyOf bind-user
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: jellyfin
+        attrs:
+          name: Jellyfin (LDAP)
+          provider: !KeyOf provider
+          # blank://blank : masquée du portail (doublon de l'app web jellyfin-web ci-dessous)
+          meta_launch_url: blank://blank
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          target: !KeyOf app
+          group: !KeyOf group
+        attrs:
+          order: 0
+          enabled: true
+          negate: false
+      - model: authentik_policies.policybinding
+        identifiers:
+          target: !KeyOf app
+          user: !KeyOf bind-user
+        attrs:
+          order: 1
+          enabled: true
+          negate: false
+      # Web : plugin SSO-Auth (fork K0lin) de Jellyfin, bouton « authentik » + redirection automatique
+      # (JavaScript Injector). Client public + PKCE : aucun secret à stocker dans Jellyfin. Nom d'utilisateur
+      # = preferred_username (= nom du compte Jellyfin), comptes existants repris tels quels.
+      - model: authentik_providers_oauth2.oauth2provider
+        id: provider-web
+        identifiers:
+          name: Provider for jellyfin-web
+        attrs:
+          client_type: public
+          client_id: jellyfin
+          authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+          invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+          redirect_uris:
+          - matching_mode: strict
+            url: https://stream.mydomain2.fr/sso/OID/redirect/authentik
+            redirect_uri_type: authorization
+          - matching_mode: strict
+            url: https://stream.mydomain2.fr/sso/OID/r/authentik
+            redirect_uri_type: authorization
+          sub_mode: hashed_user_id
+          issuer_mode: per_provider
+          include_claims_in_id_token: true
+          signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+          property_mappings:
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
+          grant_types:
+          - authorization_code
+          access_code_validity: minutes=1
+          access_token_validity: minutes=5
+      - model: authentik_core.application
+        id: app-web
+        identifiers:
+          slug: jellyfin-web
+        attrs:
+          name: Jellyfin
+          provider: !KeyOf provider-web
+          meta_launch_url: https://stream.mydomain2.fr/
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          target: !KeyOf app-web
+          group: !KeyOf group
+        attrs:
+          order: 0
+          enabled: true
+          negate: false
+      # Outpost déployé à la main (pas d'intégration Kubernetes) : son jeton (Admin > Outposts > ldap >
+      # « Voir les informations de déploiement ») va dans 1Password k8s-home/authentik-ldap, champ token.
+      - model: authentik_outposts.outpost
+        identifiers:
+          name: ldap
+        attrs:
+          type: ldap
+          providers:
+            - !KeyOf provider
+          config:
+            authentik_host: https://auth.mydomain2.fr/
+  app-comptes.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Panel de gestion des comptes (root.mydomain2.fr, dépôt Axtazer/harkesh-comptes, cf. _docs/apps/comptes.md).
+    # - Provider OIDC `comptes` : le panel agit dans authentik avec le jeton de la personne connectée
+    #   (portée goauthentik.io/api), réservé à cf-admin, A2F redemandée à chaque ouverture (prompt=login).
+    #   Pas de jeton de rafraîchissement : la session du panel meurt avec le jeton (10 min).
+    # - Compte de service comptes-synchro : LECTURE SEULE (comptes et groupes), pour la synchro vers les applis.
+    # - Flow d'invitation harkesh-invitation : services cochés dans le panel (requested_groups), traduits en
+    #   groupes par une liste blanche ; refus si l'invitation n'a pas été créée par un membre de cf-admin.
+    # - Alerte webhook vers comptes-synchro à chaque changement de compte (relance une synchro, contenu ignoré).
+    # Pas de secret ici (client secret OIDC en base + 1Password k8s-home/comptes-web).
+    version: 1
+    metadata:
+      name: harkesh - App comptes
+    entries:
+      - model: authentik_core.group
+        id: group
+        identifiers:
+          name: cf-admin
+      - model: authentik_core.user
+        id: synchro-user
+        identifiers:
+          username: comptes-synchro
+        attrs:
+          name: Synchro des comptes
+          type: service_account
+          path: services
+          permissions:
+            - authentik_core.view_user
+            - authentik_core.view_group
+      - model: authentik_providers_oauth2.oauth2provider
+        id: provider
+        identifiers:
+          name: Provider for comptes
+        attrs:
+          client_type: confidential
+          client_id: comptes
+          authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+          invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+          redirect_uris:
+          - matching_mode: strict
+            url: https://root.mydomain2.fr/callback
+            redirect_uri_type: authorization
+          sub_mode: hashed_user_id
+          issuer_mode: per_provider
+          include_claims_in_id_token: true
+          signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+          property_mappings:
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-authentik_api]]
+          # offline_access : le panel renouvelle son jeton (session 8 h max, 1 h d'inactivité) ; les actions
+          # sensibles redemandent une connexion de moins de 5 min (cf. _docs/apps/comptes.md)
+          - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-offline_access]]
+          grant_types:
+          - authorization_code
+          - refresh_token
+          access_code_validity: minutes=1
+          access_token_validity: minutes=10
+          refresh_token_validity: hours=8
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: comptes
+        attrs:
+          name: Comptes
+          provider: !KeyOf provider
+          meta_launch_url: "https://root.mydomain2.fr"
+          meta_description: Gestion des comptes et des accès aux services
+          policy_engine_mode: any
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf app
+          group: !KeyOf group
+        attrs:
+          enabled: true
+          negate: false
+      # Flow d'invitation du panel. L'invitation impose username, name, email, requested_groups et, si Pelican
+      # est coché, attributes.pelican_email (fixed_data) ; le formulaire ne demande que le mot de passe.
+      - model: authentik_flows.flow
+        id: flow-invitation
+        identifiers:
+          slug: harkesh-invitation
+        attrs:
+          name: Invitation
+          title: Crée ton compte
+          designation: enrollment
+          authentication: require_unauthenticated
+          denied_action: message
+      - model: authentik_stages_invitation.invitationstage
+        id: stage-invitation
+        identifiers:
+          name: harkesh-invitation-invitation
+        attrs:
+          continue_flow_without_invitation: false
+      - model: authentik_stages_prompt.prompt
+        id: field-password
+        identifiers:
+          name: harkesh-invitation-password
+        attrs:
+          field_key: password
+          label: Mot de passe
+          type: password
+          required: true
+          placeholder: Mot de passe
+          sub_text: 16 caractères minimum, dont 2 caractères spéciaux, 1 majuscule, 1 minuscule et 1 chiffre.
+          order: 0
+      - model: authentik_stages_prompt.prompt
+        id: field-password-repeat
+        identifiers:
+          name: harkesh-invitation-password-repeat
+        attrs:
+          field_key: password_repeat
+          label: Mot de passe (confirmation)
+          type: password
+          required: true
+          placeholder: Mot de passe (confirmation)
+          order: 1
+      - model: authentik_stages_prompt.promptstage
+        id: stage-prompt
+        identifiers:
+          name: harkesh-invitation-prompt
+        attrs:
+          fields:
+            - !KeyOf field-password
+            - !KeyOf field-password-repeat
+          validation_policies:
+            - !Find [authentik_policies_password.passwordpolicy, [name, default-password-change-password-policy]]
+      # Passe (→ refus) si l'invitation sort du cadre : clés inconnues, groupe hors liste blanche, e-mail
+      # Pelican incohérent, nom déjà pris, ou invitation créée par quelqu'un hors de cf-admin (ex. le jeton
+      # pelican-sync, qui peut créer des invitations). En cas d'erreur : refus aussi.
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-check
+        identifiers:
+          name: harkesh-invitation-controle
+        attrs:
+          expression: |
+            from authentik.core.models import User
+            ALLOWED_GROUPS = {"jellyfin", "pelican", "nextcloud-famille", "nextcloud-bts-sio"}
+            try:
+                data = request.context.get("prompt_data") or {}
+                allowed = {
+                    "username", "name", "email", "password", "password_repeat", "component", "token",
+                    "requested_groups", "attributes.pelican_email",
+                }
+                if set(data.keys()) - allowed:
+                    return True
+                groups = data.get("requested_groups")
+                if not isinstance(groups, list) or not groups or not set(groups) <= ALLOWED_GROUPS:
+                    return True
+                email = str(data.get("email", "")).lower()
+                if not email or not data.get("username"):
+                    return True
+                if "pelican" in groups and str(data.get("attributes.pelican_email", "")).lower() != email:
+                    return True
+                if "pelican" not in groups and "attributes.pelican_email" in data:
+                    return True
+                if User.objects.filter(username__iexact=data["username"]).exists():
+                    return True
+                if "pelican" in groups and User.objects.filter(attributes__pelican_email__iexact=email).exists():
+                    return True
+                # Access (SSO App du dashboard Cloudflare), Radarr et Pelican se fient à l'e-mail :
+                # une invitation ne doit jamais en usurper un.
+                if User.objects.filter(email__iexact=email).exists():
+                    return True
+                domain = email.rsplit("@", 1)[-1]
+                if any(domain == d or domain.endswith("." + d) for d in ("mydomain.fr", "mydomain2.fr")):
+                    return True
+                invite = request.context.get("invitation")
+                creator = getattr(invite, "created_by", None)
+                if creator is None or not creator.ak_groups.filter(name="cf-admin").exists():
+                    return True
+                return False
+            except Exception:
+                return True
+      - model: authentik_stages_deny.denystage
+        id: stage-deny
+        identifiers:
+          name: harkesh-invitation-refus
+        attrs:
+          deny_message: Invitation invalide, demande-en une nouvelle.
+      - model: authentik_stages_user_write.userwritestage
+        id: stage-write
+        identifiers:
+          name: harkesh-invitation-write
+        attrs:
+          user_creation_mode: always_create
+          user_type: internal
+          create_users_as_inactive: false
+      # Après la création ET l'A2F (ordre 45, après 40) : ajoute les groupes demandés (liste blanche relue ici)
+      # puis passe (False = l'étape de refus ne s'applique pas). Avant l'A2F, un invité qui s'arrête là (ou un
+      # lien fuité) aurait un accès LDAP par mot de passe seul. En cas d'erreur : refus (compte sans groupe).
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-groups
+        identifiers:
+          name: harkesh-invitation-groupes
+        attrs:
+          expression: |
+            from authentik.core.models import Group
+            ALLOWED_GROUPS = {"jellyfin", "pelican", "nextcloud-famille", "nextcloud-bts-sio"}
+            try:
+                user = request.context.get("pending_user")
+                data = request.context.get("prompt_data") or {}
+                wanted = set(data.get("requested_groups") or []) & ALLOWED_GROUPS
+                if user is None or not user.pk or not wanted:
+                    return True
+                user.ak_groups.add(*Group.objects.filter(name__in=wanted))
+                return False
+            except Exception:
+                return True
+      - model: authentik_stages_deny.denystage
+        id: stage-deny-groups
+        identifiers:
+          name: harkesh-invitation-refus-groupes
+        attrs:
+          deny_message: Ton compte est créé mais ses accès n'ont pas pu être posés. Préviens l'administrateur.
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !KeyOf stage-invitation
+        attrs:
+          order: 10
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !KeyOf stage-prompt
+        attrs:
+          order: 20
+      - model: authentik_flows.flowstagebinding
+        id: binding-deny
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !KeyOf stage-deny
+        attrs:
+          order: 25
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-deny
+          policy: !KeyOf policy-check
+        attrs:
+          enabled: true
+          negate: false
+          failure_result: true
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !KeyOf stage-write
+        attrs:
+          order: 30
+      - model: authentik_flows.flowstagebinding
+        id: binding-groups
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !KeyOf stage-deny-groups
+        attrs:
+          order: 45
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-groups
+          policy: !KeyOf policy-groups
+        attrs:
+          enabled: true
+          negate: false
+          failure_result: true
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !Find [authentik_stages_authenticator_validate.authenticatorvalidatestage, [name, harkesh-premiere-connexion-mfa]]
+        attrs:
+          order: 40
+      - model: authentik_flows.flowstagebinding
+        identifiers:
+          target: !KeyOf flow-invitation
+          stage: !Find [authentik_stages_user_login.userloginstage, [name, harkesh-premiere-connexion-login]]
+        attrs:
+          order: 100
+      # Changement de compte ou de groupe → comptes-synchro relit authentik tout de suite (sinon : toutes les
+      # 5 min). L'URL interne n'est joignable que depuis le worker (NetworkPolicy comptes) ; le contenu de
+      # l'alerte est ignoré, elle ne fait que réveiller la synchro.
+      # En-tête X-Authentik-Secret : comptes-synchro refuse l'alerte sans lui. Le secret est lu dans l'env du
+      # worker à l'envoi, jamais écrit dans la base d'authentik.
+      - model: authentik_events.notificationwebhookmapping
+        id: mapping-synchro-secret
+        identifiers:
+          name: harkesh-comptes-synchro-secret
+        attrs:
+          expression: |
+            import os
+            return {"X-Authentik-Secret": os.environ["HARKESH_COMPTES_WEBHOOK_SECRET"]}
+      - model: authentik_events.notificationtransport
+        id: transport-synchro
+        identifiers:
+          name: harkesh-comptes-synchro
+        attrs:
+          mode: webhook
+          webhook_url: http://comptes-synchro.comptes.svc.cluster.local:8081/webhook
+          webhook_mapping_headers: !KeyOf mapping-synchro-secret
+          send_once: true
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-account-change
+        identifiers:
+          name: harkesh-comptes-changement
+        attrs:
+          expression: |
+            event = request.context.get("event")
+            if not event or event.action not in ("model_created", "model_updated", "model_deleted"):
+                return False
+            model = (event.context or {}).get("model") or {}
+            return model.get("app") == "authentik_core" and model.get("model_name") in ("user", "group")
+      - model: authentik_events.notificationrule
+        id: rule-synchro
+        identifiers:
+          name: harkesh-comptes-synchro
+        attrs:
+          severity: notice
+          destination_group: !KeyOf group
+          transports:
+            - !KeyOf transport-synchro
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf rule-synchro
+          policy: !KeyOf policy-account-change
+        attrs:
+          enabled: true
+          negate: false
+  photo.yaml: |
+    # yaml-language-server: $schema=https://goauthentik.io/blueprints/schema.json
+    # Photo de profil unique, gardée dans authentik : attributes.avatar = data URI JPEG 256×256 (32 Ko au plus).
+    # - Réglage système « Avatars » = attributes.avatar,initials (à poser à la main, cf. _docs/apps/comptes.md).
+    # - Flow harkesh-photo (tuile « Ma photo » du portail) : champ fichier natif ; la politique fait réduire
+    #   l'image par le conteneur image du pod comptes-web (aucun secret, HARKESH_IMAGE_URL du serveur), la
+    #   revérifie et l'écrit dans le compte connecté seulement (never_create). Politiques réévaluées à
+    #   l'étape, jamais au plan.
+    # - Scope « avatar » : claim avatar (userinfo seulement) pour Nextcloud (user_oidc).
+    # - L'ancienne page photo.mydomain2.fr (provider « photos ») est retirée : state absent.
+    version: 1
+    metadata:
+      name: harkesh - Photo de profil
+    entries:
+      - model: authentik_providers_oauth2.scopemapping
+        id: scope-avatar
+        identifiers:
+          name: "harkesh: avatar"
+        attrs:
+          scope_name: avatar
+          description: Photo de profil
+          expression: |
+            # Photo en data URI JPEG (comptes/avatar.py d'Axtazer/harkesh-comptes), revérifiée ici. Seulement dans
+            # la réponse userinfo, jamais dans l'ID token (~44 Ko : jeton et id_token_hint de déconnexion trop gros).
+            import base64
+            http = request.http_request
+            if http is None or not http.path.endswith("/userinfo/"):
+                return {}
+            v = request.user.attributes.get("avatar")
+            p = "data:image/jpeg;base64,"
+            if not isinstance(v, str) or not v.startswith(p) or len(v) > 43715:
+                return {}
+            try:
+                b = base64.b64decode(v[len(p):], validate=True)
+            except Exception:
+                return {}
+            if len(b) > 32768 or not b.startswith(b"\xff\xd8\xff") or not b.endswith(b"\xff\xd9"):
+                return {}
+            return {"avatar": v}
+      - model: authentik_flows.flow
+        id: flow
+        identifiers:
+          slug: harkesh-photo
+        attrs:
+          name: Photo de profil
+          title: Ma photo de profil
+          designation: stage_configuration
+          authentication: require_authenticated
+          denied_action: message
+      # Tuile du portail, sans provider : ouvre le flow (visible par tout compte)
+      - model: authentik_core.application
+        id: app
+        identifiers:
+          slug: photos
+        attrs:
+          name: Ma photo
+          provider: null
+          meta_launch_url: "https://auth.mydomain2.fr/if/flow/harkesh-photo/"
+          meta_description: Changer ta photo de profil (authentik, Jellyfin, Nextcloud, Pelican)
+          policy_engine_mode: any
+      - model: authentik_providers_oauth2.oauth2provider
+        state: absent
+        identifiers:
+          name: Provider for photos
+      - model: authentik_stages_prompt.prompt
+        id: field-photo
+        identifiers:
+          name: harkesh-photo-fichier
+        attrs:
+          field_key: photo
+          label: Nouvelle photo
+          type: file
+          required: false
+          placeholder: ""
+          sub_text: JPEG, PNG ou WebP, 2 Mo au plus. L'image est coupée au centre en carré.
+          order: 0
+      - model: authentik_stages_prompt.prompt
+        id: field-retirer
+        identifiers:
+          name: harkesh-photo-retirer
+        attrs:
+          field_key: retirer
+          label: Retirer ma photo
+          type: checkbox
+          required: false
+          placeholder: ""
+          order: 1
+      - model: authentik_stages_prompt.promptstage
+        id: stage-prompt
+        identifiers:
+          name: harkesh-photo-formulaire
+        attrs:
+          fields:
+            - !KeyOf field-photo
+            - !KeyOf field-retirer
+      - model: authentik_policies_expression.expressionpolicy
+        id: policy-photo
+        identifiers:
+          name: harkesh-photo
+        attrs:
+          execution_logging: false
+          expression: |
+            # Copie de comptes/politique_photo.py (Axtazer/harkesh-comptes, testée là-bas) : garder identique.
+            # Réduit la photo envoyée (conteneur image du pod comptes-web, HARKESH_IMAGE_URL), la revérifie et prépare
+            # attributes.avatar pour la personne connectée seulement. Évaluée deux fois : résultat gardé dans le plan.
+            import base64
+            import os
+
+            plan = context["flow_plan"].context
+            if plan.get("harkesh_photo_ok"):
+                return True
+            data = plan.get("prompt_data") or {}
+            user = request.user
+            if not user.is_authenticated:
+                return False
+            if data.get("retirer") is True:
+                plan["prompt_data"] = {"attributes.avatar": ""}
+                plan["harkesh_photo_ok"] = True
+                return True
+            raw = data.get("photo")
+            if not isinstance(raw, str) or not raw.startswith("data:") or "," not in raw or len(raw) > 3_600_000:
+                ak_message("Choisis une image (JPEG, PNG ou WebP, 2 Mo au plus).")
+                return False
+            header, _, b64 = raw.partition(",")
+            if not header.endswith(";base64"):
+                ak_message("Image illisible.")
+                return False
+            try:
+                body = base64.b64decode(b64, validate=True)
+            except Exception:
+                ak_message("Image illisible.")
+                return False
+            url = os.environ.get("HARKESH_IMAGE_URL", "").rstrip("/")
+            if not url.startswith("http://") or not body:
+                ak_message("Envoi de photo indisponible pour le moment.")
+                return False
+            try:
+                r = requests.post(url + "/reduire", data=body, headers={"Content-Type": "application/octet-stream"},
+                                  timeout=(3, 20), allow_redirects=False)
+            except Exception:
+                ak_message("Envoi de photo indisponible pour le moment.")
+                return False
+            if r.status_code == 422 or r.status_code == 413:
+                ak_message(r.text[:120] if r.text.isprintable() else "Image refusée.")
+                return False
+            jpeg = r.content
+            if (r.status_code != 200 or r.headers.get("Content-Type", "") != "image/jpeg" or len(jpeg) > 32768
+                    or not jpeg.startswith(b"\xff\xd8\xff") or not jpeg.endswith(b"\xff\xd9")):
+                ak_message("Envoi de photo indisponible pour le moment.")
+                return False
+            plan["prompt_data"] = {"attributes.avatar": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}
+            plan["harkesh_photo_ok"] = True
+            return True
+      - model: authentik_policies_expression.expressionpolicy
+        state: absent
+        identifiers:
+          name: harkesh-photo-jeton
+      - model: authentik_stages_user_write.userwritestage
+        id: stage-write
+        identifiers:
+          name: harkesh-photo-ecriture
+        attrs:
+          user_creation_mode: never_create
+      - model: authentik_stages_deny.denystage
+        id: stage-deny
+        identifiers:
+          name: harkesh-photo-refus
+        attrs:
+          deny_message: Photo refusée. Recommence avec une autre image.
+      - model: authentik_flows.flowstagebinding
+        id: binding-prompt
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-prompt
+        attrs:
+          order: 5
+      - model: authentik_flows.flowstagebinding
+        id: binding-write
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-write
+        attrs:
+          order: 10
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-write
+          policy: !KeyOf policy-photo
+        attrs:
+          enabled: true
+          negate: false
+      # Photo refusée : l'écriture est sautée et cette étape affiche le refus (même politique, inversée)
+      - model: authentik_flows.flowstagebinding
+        id: binding-deny
+        identifiers:
+          target: !KeyOf flow
+          stage: !KeyOf stage-deny
+        attrs:
+          order: 20
+          evaluate_on_plan: false
+          re_evaluate_policies: true
+      - model: authentik_policies.policybinding
+        identifiers:
+          order: 0
+          target: !KeyOf binding-deny
+          policy: !KeyOf policy-photo
+        attrs:
+          enabled: true
+          negate: true

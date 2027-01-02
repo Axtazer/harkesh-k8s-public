@@ -1,0 +1,729 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Renovate config — Axtazer k8s infra",
+  "ignorePaths": [
+    "_archived/**"
+  ],
+  "extends": [
+    "config:recommended"
+  ],
+  "dependencyDashboard": {
+    "enabled": true
+  },
+  "prConcurrentLimit": 10,
+  "minimumReleaseAge": "3 days",
+  "minimumReleaseAgeBehaviour": "timestamp-optional",
+  "pinDigests": true,
+  "automerge": false,
+  "timezone": "Europe/Paris",
+  "kubernetes": {
+    "managerFilePatterns": [
+      "/alchimie-creatures/.+\\.yaml$/",
+      "/axtazer-me/.+\\.yaml$/",
+      "/bots/.+\\.yaml$/",
+      "/infra/cloudflare-tunnel-controller/.+\\.yaml$/",
+      "/flo-pro/.+\\.yaml$/",
+      "/french-breakfast/.+\\.yaml$/",
+      "/monitoring/.+\\.yaml$/",
+      "/pelican/.+\\.yaml$/",
+      "/nextcloud/.+\\.yaml$/",
+      "/shlink/.+\\.yaml$/",
+      "/study-castaldo/.+\\.yaml$/",
+      "/jellyfin/.+\\.yaml$/",
+      "/media-stack/.+\\.yaml$/",
+      "/n8n/.+\\.yaml$/",
+      "/authentik/.+\\.yaml$/",
+      "/comptes/.+\\.yaml$/",
+      "/mcp/.+\\.yaml$/"
+    ]
+  },
+  "argocd": {
+    "managerFilePatterns": [
+      "/^argocd/.+\\.yaml$/",
+      "/^infra/cilium/gateway-api-crds\\.yaml$/"
+    ]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/validate\\.yml$/"
+      ],
+      "matchStrings": [
+        "KUBECONFORM_VERSION: \"(?<currentValue>[^\"]+)\""
+      ],
+      "depNameTemplate": "yannh/kubeconform",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v?(?<version>.*)$"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^n8n/helm-values\\.yaml$/"
+      ],
+      "matchStrings": [
+        "repository:\\s*n8nio/n8n\\s*\\n\\s*tag:\\s*\"(?<currentValue>[^\"]+)\""
+      ],
+      "depNameTemplate": "n8nio/n8n",
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/update-image\\.yml$/"
+      ],
+      "matchStrings": [
+        "mikefarah/yq/releases/download/v(?<currentValue>[^/\\s]+)/yq_linux_amd64"
+      ],
+      "depNameTemplate": "mikefarah/yq",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v?(?<version>.*)$"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^infra/vps/ntfy/install\\.sh$/"
+      ],
+      "matchStrings": [
+        "IMAGE=\"(?<depName>binwiederhier/ntfy):(?<currentValue>v[^@\"]+)@(?<currentDigest>sha256:[a-f0-9]{64})\""
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Service de rendu Grafana (values du chart dans l'Application ArgoCD, tag@digest)",
+      "managerFilePatterns": [
+        "/^argocd/victoria-metrics-k8s-stack\\.yaml$/"
+      ],
+      "matchStrings": [
+        "repository:\\s*(?<depName>grafana/grafana-image-renderer)\\s*\\n(?:\\s*#.*\\n)*\\s*tag:\\s*(?<currentValue>v[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Nextcloud stack — toujours manuel, jamais automerge (migrations BDD irréversibles)",
+      "matchPackageNames": [
+        "nextcloud",
+        "mariadb",
+        "redis"
+      ],
+      "matchFileNames": [
+        "nextcloud/nextcloud.yaml"
+      ],
+      "groupName": "nextcloud-stack",
+      "automerge": false,
+      "reviewers": [
+        "Axtazer"
+      ],
+      "labels": [
+        "nextcloud",
+        "manual-review"
+      ]
+    },
+    {
+      "description": "Bloquer MariaDB major — 12.x incompatible Nextcloud + rolling release",
+      "matchPackageNames": [
+        "mariadb"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Pelican — versioning semver forcé : le versioning docker traite le suffixe (-beta38, -rc.1) comme une variante d'image et ne propose jamais beta → rc → stable",
+      "matchPackageNames": [
+        "ghcr.io/pelican/panel",
+        "ghcr.io/pelican/wings"
+      ],
+      "versioning": "semver"
+    },
+    {
+      "description": "Pelican stack — digest/patch/minor automerge, major manuel",
+      "matchPackageNames": [
+        "ghcr.io/pelican/panel",
+        "ghcr.io/pelican/wings"
+      ],
+      "groupName": "pelican-stack",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "pelican",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Pelican major — toujours manuel",
+      "matchPackageNames": [
+        "ghcr.io/pelican/panel",
+        "ghcr.io/pelican/wings"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false,
+      "reviewers": [
+        "Axtazer"
+      ]
+    },
+    {
+      "description": "alchimie-creatures — digest automerge (image interne privée, jeu statique sans état)",
+      "matchPackageNames": [
+        "ghcr.io/axtazer/alchimie-creatures"
+      ],
+      "groupName": "alchimie-creatures",
+      "minimumReleaseAge": "0 days",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "labels": [
+        "alchimie-creatures",
+        "automerge"
+      ]
+    },
+    {
+      "description": "axtazer-me — digest automerge (image interne, site statique, pas de migration)",
+      "matchPackageNames": [
+        "ghcr.io/axtazer/axtazer-me"
+      ],
+      "groupName": "axtazer-me",
+      "minimumReleaseAge": "0 days",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "labels": [
+        "axtazer-me",
+        "automerge"
+      ]
+    },
+    {
+      "description": "study-castaldo — digest automerge (image interne privée, site statique sans état ; digest aussi poussé par le workflow update-image)",
+      "matchPackageNames": [
+        "ghcr.io/axtazer/study-castaldo"
+      ],
+      "groupName": "study-castaldo",
+      "minimumReleaseAge": "0 days",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "labels": [
+        "study-castaldo",
+        "automerge"
+      ]
+    },
+    {
+      "description": "harkesh-comptes — digest automerge (image interne privée ; digest aussi poussé par le workflow update-image)",
+      "matchPackageNames": [
+        "ghcr.io/axtazer/harkesh-comptes"
+      ],
+      "groupName": "harkesh-comptes",
+      "minimumReleaseAge": "0 days",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "labels": [
+        "comptes",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Axtazia — digest automerge (image interne, pas de migration)",
+      "matchPackageNames": [
+        "ghcr.io/axtazer/axtazia"
+      ],
+      "groupName": "axtazia",
+      "minimumReleaseAge": "0 days",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "labels": [
+        "bot",
+        "automerge"
+      ]
+    },
+    {
+      "description": "flo-pro — digest automerge (image interne)",
+      "matchPackageNames": [
+        "ghcr.io/axtazer/flo-pro"
+      ],
+      "groupName": "flo-pro",
+      "minimumReleaseAge": "0 days",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "labels": [
+        "flo-pro",
+        "automerge"
+      ]
+    },
+    {
+      "description": "french-breakfast (Croissanté) — digest automerge (image interne publique, sans état)",
+      "matchPackageNames": [
+        "ghcr.io/axtazer/french-breakfast"
+      ],
+      "groupName": "french-breakfast",
+      "minimumReleaseAge": "0 days",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "labels": [
+        "french-breakfast",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Sources git du dépôt lui-même (targetRevision: master) détectées par le manager argocd — rien à suivre",
+      "matchDatasources": [
+        "git-tags"
+      ],
+      "matchPackageNames": [
+        "https://github.com/Axtazer/harkesh-k8s"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Charts Helm des Applications ArgoCD (cilium, victoria-metrics-k8s-stack, nvidia, n8n) — toujours manuel + reviewer (CNI/monitoring/GPU : composants transverses)",
+      "matchManagers": [
+        "argocd"
+      ],
+      "matchDatasources": [
+        "helm",
+        "docker"
+      ],
+      "automerge": false,
+      "reviewers": [
+        "Axtazer"
+      ],
+      "labels": [
+        "infra",
+        "manual-review"
+      ]
+    },
+    {
+      "description": "Manifests upstream suivis par tag git (CRDs Gateway API, local-path-provisioner) — manuel : Gateway API doit rester dans la matrice de compatibilité de Cilium, local-path-provisioner touche au stockage des PVC — pinDigests désactivé : l'Application ArgoCD n'a qu'un champ targetRevision, un SHA y remplacerait le tag et Renovate ne pourrait plus proposer de montée de version (le tag exact suffit à figer la version)",
+      "matchDatasources": [
+        "git-tags"
+      ],
+      "matchPackageNames": [
+        "https://github.com/kubernetes-sigs/gateway-api",
+        "https://github.com/rancher/local-path-provisioner"
+      ],
+      "pinDigests": false,
+      "automerge": false,
+      "reviewers": [
+        "Axtazer"
+      ],
+      "labels": [
+        "infra",
+        "manual-review"
+      ]
+    },
+    {
+      "description": "cloudflare-tunnel-ingress-controller — patch/minor automerge, major manuel",
+      "matchPackageNames": [
+        "cloudflare-tunnel-ingress-controller"
+      ],
+      "groupName": "cloudflare-tunnel-controller",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "infra",
+        "automerge"
+      ]
+    },
+    {
+      "description": "cAdvisor, blackbox-exporter — digest/patch/minor automerge (exporters métriques, risque nul)",
+      "matchPackageNames": [
+        "gcr.io/cadvisor/cadvisor",
+        "quay.io/prometheus/blackbox-exporter"
+      ],
+      "groupName": "monitoring",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "monitoring",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Outils CI (kubeconform, yq) — digest/patch/minor automerge, casse au pire un workflow",
+      "matchPackageNames": [
+        "yannh/kubeconform",
+        "mikefarah/yq"
+      ],
+      "groupName": "ci-tools",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "ci",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Images utilitaires (busybox, nginx) — digest/patch/minor automerge, major manuel",
+      "matchPackageNames": [
+        "busybox",
+        "nginx"
+      ],
+      "groupName": "utils",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "utils",
+        "automerge"
+      ]
+    },
+    {
+      "description": "GitHub Actions — digest/patch/minor automerge",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github-actions",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "ci",
+        "automerge"
+      ]
+    },
+    {
+      "description": "postgres partout — bloquer major (migrations BDD irréversibles)",
+      "matchPackageNames": [
+        "postgres"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "postgres partout — digest automerge (tag majeur épinglé, même version, pas de migration)",
+      "matchPackageNames": [
+        "postgres"
+      ],
+      "groupName": "postgres",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "labels": [
+        "database",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Shlink — digest/patch/minor automerge, major manuel",
+      "matchPackageNames": [
+        "shlinkio/shlink",
+        "shlinkio/shlink-web-client"
+      ],
+      "groupName": "shlink",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "shlink",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Jellyfin — versioning regex forcé : depuis la 12, les versions n'ont que deux chiffres (10.11.11 → 12.4) et le versioning docker ne compare que des tags ayant le même nombre de chiffres. Exclut aussi les tags datés (12.4.20261026-…), nightly (2026122112), -rc et par architecture",
+      "matchPackageNames": [
+        "jellyfin/jellyfin"
+      ],
+      "versioning": "regex:^(?<major>\\d{1,2})\\.(?<minor>\\d+)(?:\\.(?<patch>\\d{1,3}))?$"
+    },
+    {
+      "description": "Jellyfin — digest/patch automerge, minor/major manuel (migrations DB possibles sur minor)",
+      "matchPackageNames": [
+        "jellyfin/jellyfin"
+      ],
+      "groupName": "jellyfin",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch"
+      ],
+      "labels": [
+        "media",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Jellyfin minor/major — manuel (risk de migration DB)",
+      "matchPackageNames": [
+        "jellyfin/jellyfin"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "major"
+      ],
+      "automerge": false,
+      "reviewers": [
+        "Axtazer"
+      ],
+      "labels": [
+        "media",
+        "manual-review"
+      ]
+    },
+    {
+      "description": "n8n — digest/patch/minor automerge, major manuel",
+      "matchPackageNames": [
+        "n8nio/n8n"
+      ],
+      "groupName": "n8n",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "n8n",
+        "automerge"
+      ]
+    },
+    {
+      "description": "n8n major — toujours manuel (breaking changes entre versions majeures)",
+      "matchPackageNames": [
+        "n8nio/n8n"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false,
+      "reviewers": [
+        "Axtazer"
+      ],
+      "labels": [
+        "n8n",
+        "manual-review"
+      ]
+    },
+    {
+      "description": "Seerr (ex-Jellyseerr) — versioning semver forcé (registre avec tags roulants v3/v3.3/v3.4 qui perturbent le tri générique)",
+      "matchPackageNames": [
+        "ghcr.io/seerr-team/seerr"
+      ],
+      "versioning": "semver"
+    },
+    {
+      "description": "Seerr (ex-Jellyseerr) — digest/patch/minor automerge",
+      "matchPackageNames": [
+        "ghcr.io/seerr-team/seerr"
+      ],
+      "groupName": "seerr",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "media",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Maintainerr — digest/patch/minor automerge, major manuel (l'app peut supprimer des médias : relire les notes de version d'une major)",
+      "matchPackageNames": [
+        "ghcr.io/maintainerr/maintainerr"
+      ],
+      "groupName": "maintainerr",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "media",
+        "automerge"
+      ]
+    },
+    {
+      "description": "media-stack *arr + Gluetun — digest/patch/minor automerge, major manuel. minimumReleaseAge 0 : tags `latest` reconstruits plusieurs fois par semaine, le digest le plus récent n'atteignait jamais 3 jours → groupe bloqué en stability-days. Fusion automatique la nuit seulement (3h–6h, heure de Paris) : chaque mise à jour redémarre l'appli (qBittorrent coupé ~1 min pour Radarr/Sonarr). Gluetun suit les versions stables (vX.Y.Z), plus `latest`.",
+      "matchPackageNames": [
+        "lscr.io/linuxserver/prowlarr",
+        "lscr.io/linuxserver/radarr",
+        "lscr.io/linuxserver/sonarr",
+        "lscr.io/linuxserver/qbittorrent",
+        "ghcr.io/qdm12/gluetun"
+      ],
+      "groupName": "media-stack",
+      "minimumReleaseAge": "0 days",
+      "automerge": true,
+      "automergeSchedule": [
+        "* 3-5 * * *"
+      ],
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "media",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Authentik stack — digest/patch/minor automerge, major manuel (migrations BDD)",
+      "matchPackageNames": [
+        "ghcr.io/goauthentik/server",
+        "ghcr.io/goauthentik/ldap"
+      ],
+      "groupName": "authentik",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "authentik",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Authentik major — toujours manuel (migrations BDD irréversibles)",
+      "matchPackageNames": [
+        "ghcr.io/goauthentik/server",
+        "ghcr.io/goauthentik/ldap"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false,
+      "reviewers": [
+        "Axtazer"
+      ],
+      "labels": [
+        "authentik",
+        "manual-review"
+      ]
+    },
+    {
+      "description": "ntfy (VPS Hermès, infra/vps/ntfy/install.sh) — PR manuelle : le VPS ne suit pas le dépôt, relancer install.sh après merge",
+      "matchPackageNames": [
+        "binwiederhier/ntfy"
+      ],
+      "groupName": "ntfy",
+      "automerge": false,
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "ntfy",
+        "manual-review"
+      ],
+      "reviewers": [
+        "Axtazer"
+      ]
+    },
+    {
+      "description": "Serveurs MCP en lecture pour Claude (namespace mcp) — digest/patch/minor automerge, major manuel. Sans état ; une montée de version peut ajouter des outils : relire les notes de version d'une major (droits RBAC inchangés quoi qu'il arrive)",
+      "matchPackageNames": [
+        "quay.io/containers/kubernetes_mcp_server",
+        "ghcr.io/victoriametrics/mcp-victoriametrics",
+        "ghcr.io/victoriametrics/mcp-victorialogs"
+      ],
+      "groupName": "mcp",
+      "automerge": true,
+      "automergeType": "pr",
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "labels": [
+        "mcp",
+        "automerge"
+      ]
+    },
+    {
+      "description": "Catch-all : toute major non couverte = manuel + reviewer",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false,
+      "reviewers": [
+        "Axtazer"
+      ],
+      "labels": [
+        "major",
+        "manual-review"
+      ]
+    },
+    {
+      "description": "Service de rendu Grafana (captures du mail de secours) : sorties fréquentes, sans état",
+      "matchPackageNames": [
+        "grafana/grafana-image-renderer"
+      ],
+      "matchUpdateTypes": [
+        "digest",
+        "patch",
+        "minor"
+      ],
+      "automerge": true
+    }
+  ]
+}

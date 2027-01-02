@@ -1,0 +1,173 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: media
+  labels:
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+    shared-gateway-access: "true"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jellyfin
+  namespace: media
+  labels:
+    app: jellyfin
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: jellyfin
+  template:
+    metadata:
+      labels:
+        app: jellyfin
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Passage de 10.11 à 12, une seule fois (cf. _docs/apps/jellyfin.md) : copie complète de la config,
+        # pod arrêté (Recreate), AVANT la migration irréversible de la base, puis mise à l'écart des plugins
+        # compilés pour 10.11 (leurs réglages, plugins/configurations, restent). Rien n'est supprimé.
+        # Copie en échec = Jellyfin ne démarre pas, la base reste intacte. À retirer après validation.
+        - name: backup-before-12
+          image: busybox:latest@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              base=/srv-jellyfin
+              src=$base/config
+              dst=$base/config-10.11.11
+              old=$base/plugins-10.11.11
+              if [ ! -e "$dst" ]; then
+                need=$(du -sk "$src" | awk '{print $1}')
+                free=$(df -Pk "$base" | awk 'NR==2 {print $4}')
+                echo "config : ${need} Kio, libre : ${free} Kio"
+                # 2x la config : la copie + les sauvegardes que Jellyfin fait lui-même en migrant
+                [ "$free" -gt $((need * 2)) ] || { echo "espace insuffisant, arrêt"; exit 1; }
+                tmp="$dst.partiel-$(date +%s)"
+                cp -a "$src" "$tmp"
+                mv "$tmp" "$dst"
+                echo "copie terminée : $dst"
+              fi
+              if [ ! -e "$old/.termine" ]; then
+                mkdir -p "$old"
+                if [ -d "$src/plugins" ]; then
+                  find "$src/plugins" -mindepth 1 -maxdepth 1 -type d ! -name configurations -exec mv {} "$old/" \;
+                fi
+                touch "$old/.termine"
+                echo "plugins 10.11 mis à l'écart : $old"
+              fi
+          volumeMounts:
+            - name: srv-jellyfin
+              mountPath: /srv-jellyfin
+      containers:
+        - name: jellyfin
+          image: jellyfin/jellyfin:12.4@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771
+          securityContext:
+            allowPrivilegeEscalation: false
+          ports:
+            - containerPort: 8096
+              name: http
+          env:
+            - name: TZ
+              value: Europe/Paris
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: all
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,video,utility  # video = NVENC/NVDEC hardware transcoding
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 4Gi  # migrations et premier scan de la 12 plus lourds
+              nvidia.com/gpu: "1"  # 1 slice sur 4 (time-slicing géré par argocd/k8s-device-plugin.yaml)
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: media
+              mountPath: /media
+              readOnly: true
+          # Pas de hostPath /dev/nvidia* : la ressource nvidia.com/gpu ci-dessus fait injecter
+          # les devices ET les libs driver (NVENC) par le nvidia-container-runtime. Vérifier après
+          # rollout : kubectl exec -n media deploy/jellyfin -- ls /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm
+          # Pendant une migration, /health répond déjà 200 (« Degraded ») : on attend le vrai « Healthy »,
+          # jusqu'à 2 h, pour que la liveness ne puisse pas tuer le pod au milieu d'une migration.
+          startupProbe:
+            exec:
+              command: ["sh", "-c", "curl -fsS -m 5 http://localhost:8096/health | grep -qx Healthy"]
+            timeoutSeconds: 10
+            periodSeconds: 10
+            failureThreshold: 720
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8096
+            timeoutSeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8096
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: config
+          hostPath:
+            path: /srv/jellyfin/config
+            type: DirectoryOrCreate
+        - name: srv-jellyfin  # uniquement pour l'initContainer backup-before-12
+          hostPath:
+            path: /srv/jellyfin
+            type: Directory
+        - name: media
+          hostPath:
+            path: /mnt/hdd/media/files
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jellyfin
+  namespace: media
+spec:
+  type: ClusterIP
+  selector:
+    app: jellyfin
+  ports:
+    - name: http
+      port: 8096
+      targetPort: 8096
+---
+# Accès LAN de secours : http://192.168.1.200:31788 quand Internet (donc le tunnel Cloudflare) est
+# coupé. Seule exception à la règle « tout en ClusterIP » (cf. _docs/hote.md, Pare-feu) : un NodePort
+# est servi en eBPF par Cilium, ufw ne le filtre pas. Acceptable ici — Jellyfin a sa propre
+# authentification, le port n'est pas redirigé sur la box et Cilium n'a pas d'IPv6.
+# Créé à l'origine par `kubectl expose` (2026-08-11), déclaré ici pour ne plus être hors GitOps.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jellyfin-nodeport
+  namespace: media
+spec:
+  type: NodePort
+  selector:
+    app: jellyfin
+  ports:
+    - port: 8096
+      targetPort: 8096
+      nodePort: 31788

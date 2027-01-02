@@ -1,0 +1,23 @@
+# ARCHIVÉ 2026-12-22 : root.mydomain2.fr sert désormais le panel des comptes (comptes/routes.yaml).
+# Retour arrière : remettre ce fichier dans root-panel/ et retirer l'hôte de comptes/routes.yaml.
+---
+# Protéger root.mydomain2.fr par une policy Cloudflare Access (dashboard Zero Trust) :
+# la page liste toutes les URLs d'administration de l'infra.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: root-panel-tunnel
+  namespace: root-panel
+spec:
+  ingressClassName: cloudflare-tunnel
+  rules:
+    - host: root.mydomain2.fr
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: root-panel
+                port:
+                  number: 8080

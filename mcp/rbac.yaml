@@ -1,0 +1,76 @@
+---
+# Identité de kubernetes-mcp-server : LECTURE SEULE, SANS les Secrets.
+# - ClusterRole « view » intégrée à Kubernetes : get/list/watch sur les objets des namespaces, sauf
+#   Secrets, Roles/RoleBindings et ServiceAccount tokens ; pas d'exec, pas de port-forward, pas d'attach.
+#   Elle agrège aussi les ClusterRoles marquées rbac.authorization.k8s.io/aggregate-to-view (metrics-server…).
+# - mcp-lecture-cluster ci-dessous : objets hors namespace (nœuds, volumes, CRD) et CRD utiles au
+#   diagnostic (ArgoCD, Cilium, 1Password : OnePasswordItem = chemin de l'élément, jamais la valeur).
+# Volontairement ABSENTS : secrets (aucun verbe, nulle part), nodes/proxy (= exec via le kubelet),
+# pods/exec, pods/portforward, tout verbe d'écriture. RBAC n'a pas de « deny » : ne JAMAIS ajouter
+# resources: ["*"] ici, cela redonnerait les Secrets.
+# Vérifier : kubectl auth can-i --as=system:serviceaccount:mcp:kubernetes-mcp get secrets -A   → no
+#            kubectl auth can-i --as=system:serviceaccount:mcp:kubernetes-mcp list pods -A     → yes
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubernetes-mcp
+  namespace: mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mcp-lecture-cluster
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "persistentvolumes", "namespaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses", "csidrivers", "csinodes", "volumeattachments"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingressclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications", "applicationsets", "appprojects"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies", "ciliumclusterwidenetworkpolicies", "ciliumendpoints", "ciliumidentities"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["onepassword.com"]
+    resources: ["onepassworditems"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["operator.victoriametrics.com"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mcp-kubernetes-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: ServiceAccount
+    name: kubernetes-mcp
+    namespace: mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mcp-kubernetes-lecture-cluster
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mcp-lecture-cluster
+subjects:
+  - kind: ServiceAccount
+    name: kubernetes-mcp
+    namespace: mcp

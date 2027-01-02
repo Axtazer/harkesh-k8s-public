@@ -1,0 +1,135 @@
+---
+# Page « Ma photo » (photo.mydomain2.fr) et service des photos de profil. Même image que le panel
+# (Axtazer/harkesh-comptes, commande comptes-photos). Ouverte à tout compte authentik (client OIDC `photos`),
+# AUCUN droit dans authentik : la photo est validée par le flow harkesh-photo (jeton signé).
+#   8082 : page + images /p/<id>.jpg (public, via cloudflared)
+#   8083 : interne, synchro seulement (lecture des images, nettoyage ; secret en en-tête)
+# cf. _docs/apps/comptes.md
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: comptes-photos
+  namespace: comptes
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: comptes-photos
+  namespace: comptes
+  labels:
+    app: comptes-photos
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: comptes-photos
+  template:
+    metadata:
+      labels:
+        app: comptes-photos
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      imagePullSecrets:
+        - name: ghcr-secret
+      containers:
+        - name: photos
+          image: ghcr.io/axtazer/harkesh-comptes:latest@sha256:790e063cead65d867ce4848526e2a2fa5e09244ff240c456e4759acea733adb7
+          imagePullPolicy: IfNotPresent
+          command: ["comptes-photos"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: PUBLIC_URL
+              value: https://photo.mydomain2.fr
+            - name: AUTHENTIK_URL
+              value: https://auth.mydomain2.fr
+            # Back-channel (jeton OIDC, userinfo) par l'URL interne
+            - name: AUTHENTIK_API_URL
+              value: http://authentik-server.authentik.svc.cluster.local:9000
+            - name: OIDC_CLIENT_ID
+              value: photos
+            - name: DATA_DIR
+              value: /data
+            # Starlette écrit les fichiers reçus dans /tmp avant de les lire
+            - name: TMPDIR
+              value: /tmp
+            # Client OIDC public (PKCE), sans secret. Deux clés de l'élément comptes-web, et seulement elles
+            # (cf. onepassword.yaml)
+            - name: PHOTOS_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-web
+                  key: photos-signing-key
+            - name: PHOTOS_INTERNAL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: comptes-web
+                  key: photos-internal-secret
+          ports:
+            - containerPort: 8082
+            - containerPort: 8083
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              # décodage d'une photo de 40 Mpx au plus (Pillow) : ~160 Mo en pointe
+              memory: 384Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: comptes-photos
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: comptes-photos
+  namespace: comptes
+spec:
+  selector:
+    app: comptes-photos
+  ports:
+    - name: public
+      port: 8082
+    - name: interne
+      port: 8083

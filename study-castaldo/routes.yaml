@@ -1,0 +1,19 @@
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: study-castaldo-tunnel
+  namespace: study-castaldo
+spec:
+  ingressClassName: cloudflare-tunnel
+  rules:
+    - host: study.mydomain.fr
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: study-castaldo
+                port:
+                  number: 80

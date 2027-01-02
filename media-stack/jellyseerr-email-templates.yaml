@@ -1,0 +1,106 @@
+---
+# Modèles de mail de Jellyseerr, en français et dans le style commun des mails (noir et blanc + police machine,
+# comme les mails authentik). Chaque clé est montée par subPath par-dessus le fichier d'origine de l'image,
+# dans /app/dist/templates/email/<modèle>/ (cf. _docs/apps/authentik.md, « Style commun des mails »).
+# _harkesh.pug = habillage commun (inclus par chaque html.pug). resetpassword et generatedpassword ne sont pas
+# remplacés : la connexion locale est coupée (localLogin=false), ces mails ne partent jamais.
+# À chaque mise à jour de Seerr : vérifier que les variables passées aux modèles n'ont pas changé
+# (server/lib/notifications/agents/email.ts) ; un modèle cassé = plus aucun mail de ce type.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jellyseerr-email-templates
+  namespace: media
+data:
+  _harkesh.pug: |
+    //- Habillage commun des mails (même style que les mails authentik : noir et blanc + police machine).
+    //- Monté dans l'image par la ConfigMap jellyseerr-email-templates, cf. _docs/apps/jellyseerr.md
+    - var mono = "'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace"
+    - var sans = "-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
+    - var greet = function (name, email) { return name && name !== email ? 'Salut ' + name.replace(/\.|@/g, function (x) { return x + '\ufeff'; }) + ',' : 'Salut,'; }
+    mixin layout(preheader)
+      doctype html
+      html(lang='fr')
+        head
+          meta(charset='utf-8')
+          meta(name='viewport' content='width=device-width, initial-scale=1')
+          meta(name='color-scheme' content='light')
+          meta(name='supported-color-schemes' content='light')
+        body(style='margin: 0; padding: 0; background-color: #ffffff; font-family: ' + sans + '; color: #222222;')
+          div(style='display: none; max-height: 0; overflow: hidden; opacity: 0;') #{preheader}
+          table(role='presentation' width='100%' cellpadding='0' cellspacing='0' border='0' style='background-color: #ffffff;')
+            tr
+              td(align='center' style='padding: 40px 24px;')
+                table(role='presentation' width='100%' cellpadding='0' cellspacing='0' border='0' style='max-width: 560px;')
+                  tr
+                    td(style='padding: 0 0 22px 0; font-family: ' + mono + '; font-size: 13px; color: #111111;')
+                      b axtazer
+                      span(style='color: #999999;') &nbsp;· films et séries
+                  tr
+                    td(style='font-size: 15px; line-height: 1.6; color: #222222;')
+                      block
+                  tr
+                    td(style='padding: 36px 0 0 0;')
+                      div(style='padding-top: 14px; border-top: 1px solid #e5e5e5; font-family: ' + mono + '; font-size: 11px; line-height: 1.7; color: #888888;')
+                        if attributes.note
+                          p(style='margin: 0 0 10px 0;') #{attributes.note}
+                        if attributes.link
+                          p(style='margin: 0 0 10px 0; word-break: break-all;') Le bouton ne marche pas ? Copie ce lien : #[a(href=attributes.link style='color: #888888;') #{attributes.link}]
+                        p(style='margin: 0;') Mail automatique, ne réponds pas. Une question : contacte Axtazer.
+    mixin title(text)
+      p(style='margin: 0 0 6px 0; font-size: 22px; line-height: 1.3; font-weight: 700; color: #111111;') #{text}
+    mixin text(content)
+      p(style='margin: 0 0 22px 0; white-space: pre-line;') #{content}
+    mixin details(rows)
+      table(role='presentation' width='100%' cellpadding='0' cellspacing='0' border='0' style='margin: 0 0 26px 0; border-bottom: 1px solid #e5e5e5;')
+        each row in rows
+          if row && row.value
+            tr
+              td(style='padding: 9px 12px 9px 0; border-top: 1px solid #e5e5e5; color: #666666; width: 38%; font-size: 14px; vertical-align: top;') #{row.name}
+              td(style='padding: 9px 0; border-top: 1px solid #e5e5e5; color: #111111; font-family: ' + mono + '; font-size: 13px; vertical-align: top;') #{row.value}
+    mixin button(label, url)
+      if url
+        table(role='presentation' cellpadding='0' cellspacing='0' border='0')
+          tr
+            td(style='background-color: #111111; border-radius: 4px;')
+              a(href=url style='display: inline-block; padding: 12px 22px; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 15px; font-family: ' + sans + ';') #{label}
+  media-request-html.pug: |
+    include ../_harkesh.pug
+    - var rows = [{ name: 'Titre', value: mediaName }, { name: 'Demandé par', value: requestedBy }].concat(mediaExtra.map(function (e) { return { name: e.name, value: e.value }; }))
+    +layout(body)(note='Les alertes se règlent dans ton profil Jellyseerr, onglet Notifications.' link=actionUrl)
+      +title(greet(recipientName, recipientEmail))
+      +text(body)
+      if imageUrl
+        table(role='presentation' cellpadding='0' cellspacing='0' border='0' style='margin: 0 0 22px 0;')
+          tr
+            td
+              a(href=actionUrl)
+                img(src=imageUrl alt='' width='96' style='display: block; width: 96px; border-radius: 4px; border: 0;')
+      +details(rows)
+      +button('Voir la fiche', actionUrl)
+  media-request-subject.pug: |
+    != `${event} : ${mediaName}`
+  media-issue-html.pug: |
+    include ../_harkesh.pug
+    - var rows = [{ name: 'Titre', value: mediaName }].concat(extra.map(function (e) { return { name: e.name, value: e.value }; }))
+    +layout(body)(note='Les alertes se règlent dans ton profil Jellyseerr, onglet Notifications.' link=actionUrl)
+      +title(greet(recipientName, recipientEmail))
+      +text(body)
+      if issueDescription
+        p(style='margin: 0 0 6px 0; font-size: 14px; color: #666666;') Problème signalé
+        p(style='margin: 0 0 22px 0; padding: 12px 14px; background-color: #f5f5f5; border-radius: 4px; white-space: pre-line;') #{issueDescription}
+      if issueComment
+        p(style='margin: 0 0 6px 0; font-size: 14px; color: #666666;') Commentaire
+        p(style='margin: 0 0 22px 0; padding: 12px 14px; background-color: #f5f5f5; border-radius: 4px; white-space: pre-line;') #{issueComment}
+      +details(rows)
+      +button('Voir le signalement', actionUrl)
+  media-issue-subject.pug: |
+    != `${event} : ${mediaName}`
+  test-email-html.pug: |
+    include ../_harkesh.pug
+    +layout(body)(link=applicationUrl)
+      +title(greet(recipientName, recipientEmail))
+      +text(body)
+      +button('Ouvrir Jellyseerr', applicationUrl)
+  test-email-subject.pug: |
+    != `Test des mails de ${applicationTitle}`

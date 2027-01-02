@@ -1,0 +1,84 @@
+---
+# Site study.mydomain.fr : docs de cours BTS SIO de Florian (repo privé Axtazer/study-castaldo).
+# Site statique (Vite + nginx-unprivileged, port 8080, UID 101), sans état ni secret applicatif.
+# Image GHCR privée → ghcr-secret à créer dans ce namespace (cf. _docs/secrets.md).
+# Digest épinglé par le workflow update-image (app study-castaldo) à chaque push sur main du site.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: study-castaldo
+  namespace: study-castaldo
+  labels:
+    app: study-castaldo
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  selector:
+    matchLabels:
+      app: study-castaldo
+  # RollingUpdate : le nouveau pod passe readiness avant l'arrêt de l'ancien (aucun volume partagé)
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: study-castaldo
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      imagePullSecrets:
+        - name: ghcr-secret
+      containers:
+        - name: study-castaldo
+          image: ghcr.io/axtazer/study-castaldo:cb561ffd16b14a5f118af4c24fe5b33510c764c5@sha256:6cfdbf3114a4ed1532308f1c43c54fa4e511df8db8c5d2b132e9ccd957b15a67
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TZ
+              value: Europe/Paris
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: study-castaldo
+  namespace: study-castaldo
+spec:
+  type: ClusterIP
+  selector:
+    app: study-castaldo
+  ports:
+    - port: 80
+      targetPort: 8080

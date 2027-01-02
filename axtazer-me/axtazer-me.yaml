@@ -1,0 +1,103 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: axtazer-me
+  labels:
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+    shared-gateway-access: "true"
+---
+apiVersion: onepassword.com/v1
+kind: OnePasswordItem
+metadata:
+  name: axtazer-secrets
+  namespace: axtazer-me
+spec:
+  itemPath: "vaults/k8s-home/items/axtazer-me"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: axtazer-me
+  namespace: axtazer-me
+  labels:
+    app: axtazer-me
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  selector:
+    matchLabels:
+      app: axtazer-me
+  # RollingUpdate : le nouveau pod passe readiness avant l'arrêt de l'ancien
+  # (pas de 502 pendant un déploiement ; aucun volume partagé, rien n'impose Recreate)
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: axtazer-me
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      imagePullSecrets:
+        - name: ghcr-secret
+      containers:
+        - name: axtazer-me
+          image: ghcr.io/axtazer/axtazer-me:975306b4f53ae5031976f0937bb3415b920923ca@sha256:7664cb32c44d1f7e8036f71113733a83faed9041855113c937f4029e88f6c31c
+          ports:
+            - containerPort: 8080
+          env:
+            - name: STEAM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: axtazer-secrets
+                  key: steam-api-key
+            - name: TZ
+              value: Europe/Paris
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: axtazer-me
+  namespace: axtazer-me
+spec:
+  type: ClusterIP
+  selector:
+    app: axtazer-me
+  ports:
+    - port: 80
+      targetPort: 8080

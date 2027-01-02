@@ -1,0 +1,31 @@
+# ntfy sur le VPS Hermès (cf. _docs/vps-hermes.md#ntfy). Copié par install.sh dans ~/ntfy/etc/server.yml.
+# Comptes et jetons : PAS ici (secrets) mais dans ~/ntfy/secrets.env (NTFY_AUTH_USERS / NTFY_AUTH_TOKENS,
+# remplis par install.sh depuis 1Password). Les droits ci-dessous sont recréés à chaque démarrage : un droit
+# donné à la main (ntfy access) et absent d'ici disparaît au prochain redémarrage.
+base-url: "https://ntfy.mydomain2.fr"
+listen-http: ":2586"
+# cloudflared (tunnel VPS-Hermes) transmet l'IP du client dans X-Forwarded-For : limites de débit par vraie IP
+behind-proxy: true
+cache-file: "/var/lib/ntfy/cache.db"
+attachment-cache-dir: "/var/lib/ntfy/attachments"
+attachment-total-size-limit: "200M"
+auth-file: "/var/lib/ntfy/auth.db"
+auth-default-access: "deny-all"
+enable-signup: false
+enable-login: true
+# Notifications instantanées sur iPhone : le serveur demande à ntfy.sh de réveiller l'appli (APNs), en ne lui
+# donnant qu'un identifiant haché du sujet, jamais le message ; l'appli vient ensuite le chercher ici.
+upstream-base-url: "https://ntfy.sh"
+# Un sujet par expéditeur, chacun n'écrit que dans le sien. Le compte admin (téléphone de Flo) lit et écrit
+# partout sans ligne ici. Ajouter un expéditeur = un compte + un jeton dans secrets.env + une ligne ici.
+# Noms de sujets repris tels quels (abonnements existants du téléphone ; « Seer » avec sa majuscule, ntfy distingue).
+auth-access:
+  - "grafana:grafana:wo"
+  - "sauvegarde:harkesh-backup:wo"
+  - "kuma:uptime:wo"
+  - "radarr:radarr:wo"
+  - "sonarr:sonarr:wo"
+  - "prowlarr:prowlarr:wo"
+  - "seerr:Seer:wo"
+  # HetrixTools (supervision externe de secours) : publie avec son jeton sur le sujet des sondes
+  - "hetrixtools:uptime:wo"

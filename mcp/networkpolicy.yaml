@@ -1,0 +1,132 @@
+---
+# Deny-all par défaut (ingress + egress) pour le namespace mcp. Flux ré-ouverts :
+#   cloudflared            ─► kubernetes-mcp:8080, victoriametrics-mcp:8080, victorialogs-mcp:8081
+#   kubernetes-mcp         ─► kube-apiserver:6443                    [CiliumNetworkPolicy]
+#   victoriametrics-mcp    ─► monitoring/vmsingle:8428                (miroir : monitoring/networkpolicy.yaml)
+#   victorialogs-mcp       ─► monitoring/victoria-logs:9428           (miroir : monitoring/networkpolicy.yaml)
+#   tous                   ─► kube-dns:53
+# Aucun accès Internet : ces serveurs ne font que répondre (la doc intégrée des MCP VictoriaMetrics est
+# embarquée dans le binaire).
+# Diagnostic : kubectl exec -n kube-system ds/cilium -- hubble observe -n mcp --verdict DROPPED --follow
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-default-deny
+  namespace: mcp
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-allow-egress-dns
+  namespace: mcp
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-allow-ingress-cloudflared
+  namespace: mcp
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: ["kubernetes-mcp", "victoriametrics-mcp", "victorialogs-mcp"]
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cloudflare-tunnel-ingress-controller
+          podSelector:
+            matchLabels:
+              app: controlled-cloudflared-connector
+      ports:
+        - port: 8080
+          protocol: TCP
+        - port: 8081
+          protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: kubernetes-mcp-allow-egress-apiserver
+  namespace: mcp
+spec:
+  endpointSelector:
+    matchLabels:
+      app: kubernetes-mcp
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "6443"
+              protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: victoriametrics-mcp-allow-egress-vmsingle
+  namespace: mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: victoriametrics-mcp
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vmsingle
+              app.kubernetes.io/instance: victoria-metrics-k8s-stack
+      ports:
+        - port: 8428
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: victorialogs-mcp-allow-egress-victoria-logs
+  namespace: mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: victorialogs-mcp
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: victoria-logs-single
+              app.kubernetes.io/instance: victoria-logs
+      ports:
+        - port: 9428
+          protocol: TCP
